@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GeoBaker · 地图预览</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101c21;color:#e4eee8;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1320px;margin:auto;padding:0 4vw}
+header,nav,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{height:76px;border-bottom:1px solid #36454a}
+strong{font-size:21px;letter-spacing:-.5px}strong b,em{color:#bde899;font-style:normal}
+code,.label,footer{color:#9ab1b2;font:12px/1.6 Consolas,monospace}
+.label{letter-spacing:2px}section{display:grid;grid-template-columns:1fr 268px;gap:28px;margin:24px 0}
+article{background:#15272e;border:1px solid #34484d;border-radius:12px;overflow:hidden}
+nav{padding:14px;flex-wrap:wrap;background:#1b3037}
+button{color:#bfd0cf;font:inherit;cursor:pointer;padding:7px 12px;border:none;border-radius:5px;background:transparent}
+button:hover{background:#2d4349}button.on{background:#c4edaa;color:#1c3229;font-weight:bold}
+#stage{background:radial-gradient(ellipse,#28424b,#13242c);height:clamp(420px,68vh,840px);position:relative}
+canvas{display:block;touch-action:none;width:100%;height:100%;cursor:crosshair}
+#hint{position:absolute;bottom:8px;left:12px;color:#b9ceca;font-size:12px;pointer-events:none;background:#12252bd4;padding:4px 9px;border-radius:4px}
+h2{font-size:17px;margin:4px 0 14px}aside div.row{padding:7px 0}
+hr{border:none;border-top:1px solid #36454a;margin:18px 0}
+small{color:#a0b7b6}input{accent-color:#c4edaa;width:100%;margin:14px 0}
+#legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:12px;padding:13px 16px;color:#c3d4d1}
+i{width:11px;height:11px;display:inline-block;border-radius:2px;margin-right:5px}
+footer{border-top:1px solid #36454a;padding:15px 0;flex-wrap:wrap}
+a{color:#bde899}#point{font:13px/1.6 Consolas,monospace}
+@media(max-width:800px){section{grid-template-columns:1fr}#stage{height:65vw;min-height:290px}header code{display:none}button{padding:6px 8px}section{gap:16px}}
+</style>
+<main>
+<header><strong><b>◩</b> GeoBaker　<small>地图预览</small></strong><code id="bounds"></code></header>
+<section>
+<article>
+<nav><div id="layers"></div><div id="mode"><button class="on">平面</button><button>3D</button></div></nav>
+<div id="stage"><canvas></canvas><div id="hint"></div></div>
+<div id="legend"></div>
+</article>
+<aside>
+<span class="label">MAP / 01</span><h2>地图概况</h2>
+<div id="summary"></div><hr>
+<span class="label">SAMPLE / 02</span><h2>像元取样</h2><em id="point"></em><div id="values"></div><hr>
+<label for="lift">3D 高度夸张　<em id="factor"></em></label>
+<input id="lift" type="range" min="1" max="60" value="3">
+<small id="scale"></small>
+</aside>
+</section>
+<footer>GEObaker · EPSG:4326 · NORTH UP / 2D <div><a href="metadata.json">图层说明</a>　<a href="quality.json">质量报告</a>　<a href="reference.tif" download>参考栅格</a></div></footer>
+</main>
+<script>
+const D=__PAYLOAD__;
+const $=s=>document.querySelector(s), n=D.n, E=D.enc, Q=D.quality;
+const [w,s,e,north]=D.box, [dx,dy]=D.spacing;
+const A={}, names={preview:"地表",heightmap:"高程",population:"人口",water:"水域",slope:"坡度",urban:"建成区"};
+const classes={0:"缺测",10:"林地",20:"灌丛",30:"草地",40:"耕地",50:"建成区",60:"裸地",70:"冰雪",80:"水域",90:"湿地",95:"红树林",100:"苔藓"};
+for(const [key,str] of Object.entries(D.layers)){
+ const b=Uint8Array.from(atob(str),c=>c.charCodeAt(0));
+ A[key]=E[key].dtype==="uint16"?new Uint16Array(b.buffer):b;
+}
+const cv=$("canvas"),ctx=cv.getContext("2d"), source=document.createElement("canvas");
+source.width=source.height=n;
+const sc=source.getContext("2d"), pic=sc.createImageData(n,n), h=E.heightmap;
+const valid=(k,i)=>(A.validity[i]&E[k].valid_bits)===E[k].valid_bits;
+const height=i=>h.min+A.heightmap[i]*(h.max-h.min)/65535;
+const row=(name,val)=>'<div class="row"><small>'+name+'</small><span>'+val+'</span></div>';
+const pct=v=>(100*v/Q.pixels).toFixed(1)+"%";
+$("#bounds").textContent=D.box.map(x=>x.toFixed(4)+"°").join("  /  ");
+$("#summary").innerHTML=row("输出尺寸",D.width+" × "+D.width)+row("高程范围",h.min.toFixed(1)+" – "+h.max.toFixed(1)+" m")+row("三层均有效",pct(Q.common_valid_pixels))+row("水域像元",pct(Q.water_pixels))+row("水面人口冲突已遮罩",Q.positive_density_on_water_before.toLocaleString());
+$("#scale").textContent="预览采样 "+n+" × "+n+"，平面朝北。中心像元约 "+dx.toFixed(1)+" × "+dy.toFixed(1)+" 米。3D 仅供观察地形。";
+let mode=0,key="preview",angle=-.48,tilt=.80,rect,drag=null;
+function show(x,y){
+ const i=x+y*n;
+ $("#point").textContent=(w+(x+.5)*(e-w)/n).toFixed(4)+"°, "+(north-(y+.5)*(north-s)/n).toFixed(4)+"°";
+ $("#values").innerHTML=row("地表",classes[A.landcover[i]])+row("高程",valid("heightmap",i)?height(i).toFixed(1)+" m":"缺测")+
+ row("游戏人口密度",valid("population",i)?Math.expm1(E.population.log_max*A.population[i]/65535).toFixed(1)+" 人/km²":"缺测")+
+ row("坡度",valid("slope",i)?(90*A.slope[i]/65535).toFixed(1)+"°":"不可用");
+}
+function color(){
+ const present=new Set(A.landcover);
+ for(let i=0;i<n*n;i++){
+  let c=[50,46,65], v=A[key][i]/65535;
+  if(key==="preview") c=A.preview.subarray(i*3,i*3+3);
+  else if(valid(key,i)){
+   if(key==="water"||key==="urban") c=A[key][i]?(key==="water"?[76,185,226]:[244,152,100]):[33,52,59];
+   else if(key==="population") c=[19+237*v,39+158*v*v,53+64*v*v];
+   else if(key==="slope") c=[45+210*v,120-73*v,110-85*v];
+   else c=[35+213*v,73+172*v,87+144*v];
+  }
+  pic.data.set(c,i*4);pic.data[i*4+3]=255;
+ }
+ sc.putImageData(pic,0,0);
+ const desc={water:"蓝色为常年水域",urban:"橙色为建成区",population:"暗 → 亮　人口密度从低到高（对数）",heightmap:"暗 → 亮　低海拔到高海拔",slope:"绿 → 红　0° 到 90°"};
+ $("#legend").innerHTML=key==="preview"?Object.keys(classes).filter(k=>present.has(+k)).map(k=>'<span><i style="background:'+E.preview.palette[k]+'"></i>'+classes[k]+'</span>').join(""):desc[key]+"　·　灰紫为缺测或不可用";
+ draw();
+}
+function draw(){
+ const W=cv.width,H=cv.height, lift=+$("#lift").value;
+ ctx.clearRect(0,0,W,H);$("#factor").textContent=lift+"×";
+ $("#hint").textContent=mode?"拖动旋转视角":"移动查看像元 · 北 ↑";
+ const rx=dx/Math.max(dx,dy),ry=dy/Math.max(dx,dy);
+ if(!mode){
+  const z=.94*Math.min(W/rx,H/ry);
+  rect=[(W-rx*z)/2,(H-ry*z)/2,rx*z,ry*z];
+  ctx.imageSmoothingEnabled=false;ctx.drawImage(source,...rect);return;
+ }
+ const m=Math.min(n-1,116), ca=Math.cos(angle),sa=Math.sin(angle),ct=Math.cos(tilt),st=Math.sin(tilt);
+ const span=Math.max(dx,dy)*D.width, high=(h.max-h.min)*lift/span;
+ const scale=.9*Math.min(W/(Math.abs(rx*ca)+Math.abs(ry*sa)),H/((Math.abs(rx*sa)+Math.abs(ry*ca))*ct+high*st));
+ const grid=[], faces=[];
+ for(let j=0;j<=m;j++)for(let i=0;i<=m;i++){
+  const x=(i/m-.5)*rx,y=(j/m-.5)*ry, p=Math.round(i*(n-1)/m)+n*Math.round(j*(n-1)/m);
+  const z=valid("heightmap",p)?(height(p)-h.min)*lift/span:0;
+  grid.push([W/2+scale*(x*ca-y*sa),H/2+scale*((x*sa+y*ca)*ct-(z-high/2)*st),p]);
+  if(i&&j)faces.push([x*sa+y*ca,grid.length-1]);
+ }
+ faces.sort((a,b)=>a[0]-b[0]);ctx.lineWidth=1.1;
+ for(const [,k] of faces){
+  const verts=[grid[k-m-2],grid[k-m-1],grid[k],grid[k-1]];
+  if(verts.some(v=>!valid("heightmap",v[2])))continue;
+  const p=4*grid[k][2], b=pic.data;
+  ctx.beginPath();for(const [x,y] of verts)ctx.lineTo(x,y);
+  ctx.closePath();ctx.strokeStyle=ctx.fillStyle="rgb("+b[p]+","+b[p+1]+","+b[p+2]+")";ctx.fill();ctx.stroke();
+ }
+}
+for(const k in names){
+ const b=document.createElement("button");b.textContent=names[k];b.className=k===key?"on":"";
+ b.onclick=()=>{$("#layers .on").className="";b.className="on";key=k;color()};$("#layers").append(b);
+}
+function switchMode(i){
+ mode=i;[...$("#mode").children].forEach((b,j)=>b.className=i===j?"on":"");
+ cv.style.cursor=i?"grab":"crosshair";draw();
+}
+[...$("#mode").children].forEach((b,i)=>b.onclick=()=>switchMode(i));
+$("#lift").oninput=()=>switchMode(1);
+cv.onpointerdown=ev=>{cv.setPointerCapture(ev.pointerId);drag=[ev.clientX,ev.clientY]};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+cv.onpointermove=ev=>{
+ if(mode){
+  if(drag){angle+=(ev.clientX-drag[0])*.009;tilt=Math.max(.15,Math.min(1.45,tilt+(ev.clientY-drag[1])*.008));drag=[ev.clientX,ev.clientY];draw()}return;
+ }
+ const [a,b,u,v]=rect,x=Math.floor((ev.offsetX*cv.width/cv.clientWidth-a)*n/u),y=Math.floor((ev.offsetY*cv.height/cv.clientHeight-b)*n/v);
+ if(x>=0&&y>=0&&x<n&&y<n)show(x,y);
+};
+new ResizeObserver(()=>{const d=Math.min(2,devicePixelRatio);cv.width=cv.clientWidth*d;cv.height=cv.clientHeight*d;draw()}).observe(cv);
+show(n>>1,n>>1);color();
+</script>
+</html>

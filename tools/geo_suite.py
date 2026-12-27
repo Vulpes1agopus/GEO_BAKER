@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -22,7 +20,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib import colors
 from matplotlib.colors import BoundaryNorm, ListedColormap
 import numpy as np
 
@@ -30,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from geo_baker_pkg.core import (
     TILE_DIR,
-    URBAN_NAMES,
     ZONE_NAMES,
     ZONE_WATER,
     navigate_qtr5,
@@ -38,7 +34,7 @@ from geo_baker_pkg.core import (
     navigate_qtr5_pop,
     unwrap_terrain_tile,
 )
-from geo_baker_pkg.io import query_elevation, query_population
+from geo_baker_pkg.io import TileReader
 
 
 # Shared colormaps
@@ -225,27 +221,21 @@ def cmd_verify(args: argparse.Namespace) -> None:
             print(f"  {name} ({lat:.4f},{lon:.4f}) zone={zname}, pop={pop:.0f}, urban={urban} -> {'; '.join(issues)}")
 
 
-def _query_tile(lat: float, lon: float, tile_dir: Path) -> Optional[Dict[str, float]]:
-    lat_int, lon_int = int(np.floor(lat)), int(np.floor(lon))
-    frac_lat, frac_lon = lat - lat_int, lon - lon_int
-    qf = tile_dir / f"{lon_int}_{lat_int}.qtree"
-    pf = tile_dir / f"{lon_int}_{lat_int}.pop"
-    terrain_loaded = _read_terrain_payload(qf)
-    pop_data = _read_pop_payload(pf)
-    if terrain_loaded is None or pop_data is None:
-        return None
-    if len(terrain_loaded[0]) <= 1:
-        return {"elevation": 0.0, "zone": float(ZONE_WATER), "pop": 0.0, "urban": 0.0}
-    tn = _navigate_terrain_payload(terrain_loaded[0], terrain_loaded[1], frac_lat, frac_lon)
-    pn = navigate_qtr5_pop(pop_data, frac_lat, frac_lon) if len(pop_data) > 1 else None
-    if not tn or not tn.get("is_leaf"):
-        return None
-    return {
-        "elevation": float(tn.get("elevation", 0)),
-        "zone": float(tn.get("zone", 0)),
-        "pop": float(pn.get("pop_density", 0) if pn and pn.get("is_leaf") else 0),
-        "urban": float(pn.get("urban_zone", 0) if pn and pn.get("is_leaf") else 0),
-    }
+def _sample_layers(lats, lons, tile_dir=None):
+    reader = TileReader(tile_dir)
+    shape = (len(lats), len(lons))
+    elev, zone, pop, urban = (np.full(shape, np.nan, dtype=np.float32) for _ in range(4))
+    for i, lat in enumerate(lats):
+        for j, lon in enumerate(lons):
+            e = reader.query_elevation(lat, lon)
+            p = reader.query_population(lat, lon)
+            if e:
+                elev[i, j] = e["elevation"]
+                zone[i, j] = e["zone"]
+            if p:
+                pop[i, j] = p["pop_density"]
+                urban[i, j] = p["urban_zone"]
+    return elev, zone, pop, urban
 
 
 def cmd_quad_view(args: argparse.Namespace) -> None:
@@ -262,24 +252,11 @@ def cmd_quad_view(args: argparse.Namespace) -> None:
         raise ValueError("Need --bbox, --city, or --global-view")
 
     res = max(20, int(args.resolution))
-    lats = np.linspace(bbox[0], bbox[2], res)
-    lons = np.linspace(bbox[1], bbox[3], res)
-    elev = np.full((res, res), np.nan, dtype=np.float32)
-    zone = np.full((res, res), np.nan, dtype=np.float32)
-    pop = np.full((res, res), np.nan, dtype=np.float32)
-    urban = np.full((res, res), np.nan, dtype=np.float32)
-
-    for i, lat in enumerate(lats):
-        for j, lon in enumerate(lons):
-            r = _query_tile(float(lat), float(lon), tile_dir)
-            if not r:
-                continue
-            elev[i, j] = r["elevation"]
-            zone[i, j] = r["zone"]
-            pop[i, j] = r["pop"]
-            urban[i, j] = r["urban"]
-
+    lats = bbox[0] + (np.arange(res) + 0.5) * (bbox[2] - bbox[0]) / res
+    lons = bbox[1] + (np.arange(res) + 0.5) * (bbox[3] - bbox[1]) / res
+    elev, zone, pop, urban = _sample_layers(lats, lons, tile_dir)
     fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
     extent = [bbox[1], bbox[3], bbox[0], bbox[2]]
 
     im0 = axes[0, 0].imshow(elev, origin="lower", extent=extent, cmap="terrain", interpolation="nearest", aspect="auto")
@@ -414,21 +391,9 @@ def cmd_heatmaps(args: argparse.Namespace) -> None:
     rows = max(2, int(args.rows))
     cols = max(2, int(args.cols))
 
-    lats = np.linspace(lat_max, lat_min, rows)
-    lons = np.linspace(lon_min, lon_max, cols)
-    elev = np.full((rows, cols), np.nan, dtype=np.float32)
-    pop = np.full((rows, cols), np.nan, dtype=np.float32)
-    zone = np.full((rows, cols), np.nan, dtype=np.float32)
-    urban = np.full((rows, cols), np.nan, dtype=np.float32)
-
-    for i, lat in enumerate(lats):
-        for j, lon in enumerate(lons):
-            e = query_elevation(float(lat), float(lon)) or {}
-            p = query_population(float(lat), float(lon)) or {}
-            elev[i, j] = float(e.get("elevation", np.nan))
-            zone[i, j] = float(e.get("zone", np.nan))
-            pop[i, j] = float(p.get("pop_density", np.nan))
-            urban[i, j] = float(p.get("urban_zone", np.nan))
+    lats = lat_max - (np.arange(rows) + 0.5) * (lat_max - lat_min) / rows
+    lons = lon_min + (np.arange(cols) + 0.5) * (lon_max - lon_min) / cols
+    elev, zone, pop, urban = _sample_layers(lats, lons)
 
     extent = [lon_min, lon_max, lat_min, lat_max]
     fig, axes = plt.subplots(2, 2, figsize=(args.figure_width, args.figure_height), constrained_layout=True)
@@ -527,4 +492,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

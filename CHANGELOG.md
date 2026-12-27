@@ -1,14 +1,16 @@
 # Changelog
 
-## Unreleased
+## 2.0.0a2
 
-- Prepared the repository for public release.
-- Kept generated tiles, GeoPack binaries, preview images, logs, caches, and
-  backups out of Git.
-- Added a concise public README and documentation index.
-- Synced the current package, tool, script, and test layout from the active
-  development workspace.
-- Documented QTR5 and GeoPack formats in the bilingual `README.md`.
+- Added experimental GBK1 compression, bounded elevation error, file budgets and block reads.
+- Added offline pack verification, reference export and comparisons against tiled GeoTIFF.
+- Kept the QTR command line and reader available alongside the new compiler.
+
+## 2.0.0a1
+
+- Added a raster compiler for aligned elevation, WorldCover and population density.
+- Added offline demo data, PNG textures, an interactive viewer and quality reports.
+- Hardened legacy offline execution, incremental packing and interrupted writes.
 
 ## 1.0.0
 

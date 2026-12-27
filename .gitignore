@@ -74,3 +74,10 @@ Thumbs.db
 # Temporary
 *.tmp
 *.bak
+
+# Packaging and default GeoBaker 2 output
+/build/
+/dist/
+/GeoBaker-map/
+*.gbk
+!docs/media/geobaker.png

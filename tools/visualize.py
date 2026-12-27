@@ -11,9 +11,7 @@ Usage / 用法:
     python tools/visualize.py overview --pack terrain.dat -o global_overview.png
     python tools/visualize.py compare --lat 39.9 --lon 116.4 -o beijing_compare.png
 """
-import os
 import sys
-import struct
 import argparse
 import json
 from pathlib import Path
@@ -28,15 +26,10 @@ from matplotlib.collections import LineCollection
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from geo_baker_pkg.core import (
-    TILE_DIR, ZONE_WATER, ZONE_NATURAL, ZONE_FOREST, ZONE_HARSH,
-    ZONE_NAMES, GRADIENT_NAMES, URBAN_NAMES,
-    _GPK_MAGIC, _POP_MAGIC, _GPK_HEADER_SIZE, _GPK_GRID_W, _GPK_GRID_H, _GPK_INDEX_SIZE,
-    decode_node_16, decode_node_qtr6, decode_pop_leaf_node, decode_elevation, decode_pop_density, unwrap_terrain_tile,
-    navigate_qtr5, navigate_qtr5_pop,
+    TILE_DIR, ZONE_WATER, ZONE_NAMES, URBAN_NAMES,
+    decode_node_16, decode_node_qtr6, decode_pop_leaf_node, unwrap_terrain_tile,
 )
-from geo_baker_pkg.io import query_elevation, query_population
-import geo_baker_pkg.core as gb_core
-import geo_baker_pkg.io as gb_io
+from geo_baker_pkg.io import TileReader
 
 plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -95,9 +88,10 @@ def _draw_elevation(ax, elev_grid, extent, zone_grid=None, interpolation="neares
     land = np.ma.masked_where(water | suspect_zero_land | ~np.isfinite(elev), elev)
     finite_land = np.asarray(land.compressed(), dtype=np.float32)
     vmax = float(np.nanpercentile(finite_land, 99.5)) if finite_land.size else 1.0
+    vmin = min(float(finite_land.min()), 0.0) if finite_land.size else 0.0
     im = ax.imshow(
         land, origin="lower", extent=extent,
-        cmap=ELEVATION_LAND_CMAP, vmin=0, vmax=max(vmax, 1.0),
+        cmap=ELEVATION_LAND_CMAP, vmin=vmin, vmax=max(vmax, 1.0),
         interpolation=interpolation, aspect="auto"
     )
 
@@ -115,8 +109,8 @@ def _draw_elevation(ax, elev_grid, extent, zone_grid=None, interpolation="neares
 def _sample_grid(bbox, resolution, query_fn):
     """Sample a grid of values from query function / 从查询函数采样网格"""
     lat_min, lon_min, lat_max, lon_max = bbox
-    lats = np.linspace(lat_min, lat_max, resolution)
-    lons = np.linspace(lon_min, lon_max, resolution)
+    lats = lat_min + (np.arange(resolution) + 0.5) * (lat_max - lat_min) / resolution
+    lons = lon_min + (np.arange(resolution) + 0.5) * (lon_max - lon_min) / resolution
     grid = np.full((resolution, resolution), np.nan, dtype=np.float32)
 
     for i, lat in enumerate(lats):
@@ -130,18 +124,20 @@ def _sample_grid(bbox, resolution, query_fn):
 
 def _sample_elevation_grid(bbox, resolution):
     """Sample elevation grid / 采样海拔网格"""
-    return _sample_grid(bbox, resolution, lambda lat, lon: (query_elevation(lat, lon) or {}).get('elevation', np.nan))
+    reader = TileReader()
+    return _sample_grid(bbox, resolution, lambda lat, lon: (reader.query_elevation(lat, lon) or {}).get('elevation', np.nan))
 
 
-def _sample_elevation_zone_grids(bbox, resolution):
+def _sample_elevation_zone_grids(bbox, resolution, tile_dir=None):
+    reader = TileReader(tile_dir)
     lat_min, lon_min, lat_max, lon_max = bbox
-    lats = np.linspace(lat_min, lat_max, resolution)
-    lons = np.linspace(lon_min, lon_max, resolution)
+    lats = lat_min + (np.arange(resolution) + 0.5) * (lat_max - lat_min) / resolution
+    lons = lon_min + (np.arange(resolution) + 0.5) * (lon_max - lon_min) / resolution
     elev = np.full((resolution, resolution), np.nan, dtype=np.float32)
     zone = np.full((resolution, resolution), np.nan, dtype=np.float32)
     for i, lat in enumerate(lats):
         for j, lon in enumerate(lons):
-            result = query_elevation(lat, lon)
+            result = reader.query_elevation(lat, lon)
             if result is not None:
                 elev[i, j] = result.get('elevation', np.nan)
                 zone[i, j] = result.get('zone', np.nan)
@@ -150,34 +146,40 @@ def _sample_elevation_zone_grids(bbox, resolution):
 
 def _sample_population_grid(bbox, resolution):
     """Sample population grid / 采样人口网格"""
-    return _sample_grid(bbox, resolution, lambda lat, lon: (query_population(lat, lon) or {}).get('pop_density', np.nan))
+    reader = TileReader()
+    return _sample_grid(bbox, resolution, lambda lat, lon: (reader.query_population(lat, lon) or {}).get('pop_density', np.nan))
 
 
 def _sample_asset_grids(bbox, width, height):
     """Sample all public export layers in one pass / 一次采样所有公开导出图层"""
     lat_min, lon_min, lat_max, lon_max = bbox
-    lats = np.linspace(lat_min, lat_max, height)
-    lons = np.linspace(lon_min, lon_max, width)
+    # North-up image with pixel centers inside the requested half-open bbox.
+    lats = lat_max - (np.arange(height) + 0.5) * (lat_max - lat_min) / height
+    lons = lon_min + (np.arange(width) + 0.5) * (lon_max - lon_min) / width
     elev = np.full((height, width), np.nan, dtype=np.float32)
     zone = np.full((height, width), ZONE_WATER, dtype=np.uint8)
     water = np.zeros((height, width), dtype=np.uint8)
     pop = np.zeros((height, width), dtype=np.float32)
     urban = np.zeros((height, width), dtype=np.uint8)
 
+    reader = TileReader()
     total = width * height
     done = 0
     report_step = max(1, total // 50)
     for i, lat in enumerate(lats):
         for j, lon in enumerate(lons):
-            terrain = query_elevation(lat, lon) or {}
-            population = query_population(lat, lon) or {}
+            terrain = reader.query_elevation(lat, lon) or {}
+            population = reader.query_population(lat, lon) or {}
             e = terrain.get("elevation", np.nan)
             z = int(terrain.get("zone", ZONE_WATER))
             elev[i, j] = e
             zone[i, j] = np.uint8(np.clip(z, 0, 3))
-            water[i, j] = 1 if z == ZONE_WATER or (np.isfinite(e) and e <= 0) else 0
-            pop[i, j] = float(population.get("pop_density", 0.0) or 0.0)
-            urban[i, j] = np.uint8(np.clip(int(population.get("urban_zone", 0) or 0), 0, 7))
+            water[i, j] = int(z == ZONE_WATER)
+            # Different quadtree depths can leave a coarse population leaf
+            # over water. Preserve raw queries, enforce consistency on export.
+            if not water[i, j]:
+                pop[i, j] = float(population.get("pop_density", 0.0) or 0.0)
+                urban[i, j] = np.uint8(np.clip(int(population.get("urban_zone", 0) or 0), 0, 7))
             done += 1
             if done % report_step == 0 or done == total:
                 pct = done / total * 100.0
@@ -198,14 +200,14 @@ def _encode_gray(arr, bit_depth):
 def _save_gray_png(path, normalized, bit_depth):
     from PIL import Image
 
-    encoded, mode = _encode_gray(normalized, bit_depth)
-    Image.fromarray(encoded, mode=mode).save(path)
+    encoded, _ = _encode_gray(normalized, bit_depth)
+    Image.fromarray(encoded).save(path)
 
 
 def _save_index_png(path, arr):
     from PIL import Image
 
-    Image.fromarray(np.asarray(arr, dtype=np.uint8), mode="L").save(path)
+    Image.fromarray(np.asarray(arr, dtype=np.uint8)).save(path)
 
 
 def _format_bytes(num):
@@ -276,6 +278,8 @@ def cmd_export_map_assets(args):
     metadata = {
         "bbox": {"south": bbox[0], "west": bbox[1], "north": bbox[2], "east": bbox[3]},
         "resolution": {"width": width, "height": height},
+        "sampling": "pixel centers, first row north, first column west",
+        "population_masked_by_water": True,
         "heightmap": {
             "file": height_path.name,
             "bit_depth": args.bit_depth,
@@ -292,8 +296,8 @@ def cmd_export_map_assets(args):
             "pop_density_max_for_scale": pop_max,
         },
         "water_mask": {"file": water_path.name, "values": {"0": "land", "255": "water"}},
-        "zone_index": {"file": zone_path.name, "values": {str(i): name for i, name in enumerate(ZONE_NAMES)}},
-        "urban_index": {"file": urban_path.name, "values": {str(i): name for i, name in enumerate(URBAN_NAMES)}},
+        "zone_index": {"file": zone_path.name, "values": ZONE_NAMES},
+        "urban_index": {"file": urban_path.name, "values": URBAN_NAMES},
     }
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -306,12 +310,14 @@ def cmd_export_map_assets(args):
 
 def _sample_zone_grid(bbox, resolution):
     """Sample zone grid / 采样区域网格"""
-    return _sample_grid(bbox, resolution, lambda lat, lon: (query_elevation(lat, lon) or {}).get('zone', np.nan))
+    reader = TileReader()
+    return _sample_grid(bbox, resolution, lambda lat, lon: (reader.query_elevation(lat, lon) or {}).get('zone', np.nan))
 
 
 def _sample_gradient_grid(bbox, resolution):
     """Sample gradient grid / 采样坡度网格"""
-    return _sample_grid(bbox, resolution, lambda lat, lon: (query_elevation(lat, lon) or {}).get('gradient_level', np.nan))
+    reader = TileReader()
+    return _sample_grid(bbox, resolution, lambda lat, lon: (reader.query_elevation(lat, lon) or {}).get('gradient_level', np.nan))
 
 
 def _load_tile_blob(tile_dir, lon_int, lat_int, kind):
@@ -322,7 +328,7 @@ def _load_tile_blob(tile_dir, lon_int, lat_int, kind):
     raw = path.read_bytes()
     if kind == "terrain":
         return unwrap_terrain_tile(raw)
-    return raw, "pop"
+    return unwrap_terrain_tile(raw)[0], "pop"
 
 
 def _iter_leaf_boxes(nodes_raw, decode_fn, lat_min, lat_max, lon_min, lon_max):
@@ -456,6 +462,7 @@ def cmd_overview(args):
     from geo_baker_pkg.io import GeoPackReader
     with GeoPackReader(pack_path) as reader:
         grid = np.full((h, w), np.nan, dtype=np.float32)
+        zones = np.full_like(grid, np.nan)
         for lat in range(-90, 90):
             for lon in range(-180, 180):
                 for si in range(samples_per_tile):
@@ -467,10 +474,11 @@ def cmd_overview(args):
                             row = (lat + 90) * samples_per_tile + si
                             col = (lon + 180) * samples_per_tile + sj
                             grid[row, col] = node.get('elevation', 0)
+                            zones[row, col] = node.get('zone', ZONE_WATER)
 
     fig, ax = plt.subplots(figsize=(36, 18))
     im = _draw_elevation(
-        ax, grid, [-180, 180, -90, 90], None,
+        ax, grid, [-180, 180, -90, 90], zones,
         interpolation="nearest", title="Global Elevation Overview"
     )
     ax.set_xlabel("Longitude")
@@ -592,19 +600,16 @@ def cmd_compare(args):
     resolution = max(80, int(args.resolution))
 
     tile_dir = str(Path(args.tile_dir).resolve())
-    if args.tile_dir:
-        os.environ["GEO_BAKER_TILE_DIR"] = tile_dir
-        gb_core.TILE_DIR = tile_dir
-        gb_io.TILE_DIR = tile_dir
-
-    _, _, urban_grid = _sample_grid(
-        bbox,
-        resolution,
-        lambda qlat, qlon: (query_population(qlat, qlon) or {}).get('urban_zone', np.nan),
-    )
-    _, _, zone_grid = _sample_zone_grid(bbox, resolution)
-    _, _, elev_grid = _sample_elevation_grid(bbox, resolution)
-    _, _, pop_grid = _sample_population_grid(bbox, resolution)
+    lats, lons, elev_grid, zone_grid = _sample_elevation_zone_grids(bbox, resolution, tile_dir)
+    reader = TileReader(tile_dir)
+    pop_grid = np.full_like(elev_grid, np.nan)
+    urban_grid = np.full_like(elev_grid, np.nan)
+    for i, y in enumerate(lats):
+        for j, x in enumerate(lons):
+            node = reader.query_population(y, x)
+            if node is not None:
+                pop_grid[i, j] = node["pop_density"]
+                urban_grid[i, j] = node["urban_zone"]
 
     min_w = max(1920, int(args.min_width))
     min_h = max(1080, int(args.min_height))
@@ -722,7 +727,7 @@ def main():
     c.add_argument(
         "--tile-dir",
         type=str,
-        default=str(Path(__file__).resolve().parent.parent / "tiles"),
+        default=TILE_DIR,
         help="Tile directory path / 瓦片目录路径",
     )
     c.add_argument("-o", "--output", type=str, default="compare.png", help="Output path / 输出路径")

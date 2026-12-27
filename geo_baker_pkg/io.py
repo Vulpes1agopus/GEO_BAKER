@@ -6,21 +6,22 @@ GeoPack格式: zstd压缩, 360×180网格索引, O(1)随机访问
 """
 
 import json
+from collections import OrderedDict
+from contextlib import ExitStack
 import os
 import struct
 import logging
 from pathlib import Path
 
-import numpy as np
+from functools import lru_cache
+from math import floor
 
 from .core import (
     TILE_DIR, _GPK_MAGIC, _POP_MAGIC,
     _GPK_HEADER_SIZE, _GPK_GRID_W, _GPK_GRID_H, _GPK_INDEX_SIZE,
     MAX_PACK_SIZE_MB,
     ZONE_WATER, ZONE_NAMES, URBAN_NAMES, GRADIENT_NAMES,
-    _POP_NOISE_FLOOR,
-    QTR5_TILE_MAGIC, QTR6_TILE_MAGIC, TILE_HEADER_SIZE,
-    decode_node_16, decode_node_qtr6, decode_pop_leaf_node,
+    WATER_BYTE, atomic_output, valid_tile_blob,
     navigate_qtr5, navigate_qtr6, navigate_qtr5_pop, unwrap_terrain_tile,
 )
 
@@ -38,54 +39,94 @@ _SHARD_INDEX_ENTRY_SIZE = 8
 # 打包 / Packing
 # ═══════════════════════════════════════════════════════════════════
 
+_HEADER = struct.Struct("<4sHIIIIIIH")
+_ENTRY = struct.Struct("<QQ")
+_DATA_START = _GPK_HEADER_SIZE + _GPK_INDEX_SIZE
+_GRID_SIZE = _GPK_GRID_W * _GPK_GRID_H
+
+
 def _gpk_tile_index(lat, lon):
+    if not (-90 <= lat < 90 and -180 <= lon < 180):
+        raise ValueError(f"Tile outside global grid: {lon},{lat}")
     return (lat + 90) * _GPK_GRID_W + (lon + 180)
 
 
-def _pack_tiles_inner(output_path, magic, glob_pattern):
-    tile_dir = Path(TILE_DIR)
-    if not tile_dir.exists():
-        logger.error(f"[PACK] 无瓦片目录")
-        return
-    tile_files = sorted(tile_dir.glob(glob_pattern))
-    if not tile_files:
-        logger.error(f"[PACK] 未找到 {glob_pattern} 文件")
-        return
-    zstd_cctx = None
+def _compressor():
     try:
         import zstandard as zstd
-        zstd_cctx = zstd.ZstdCompressor(level=9, threads=-1)
     except ImportError:
-        logger.warning("[PACK] zstandard 不可用，输出将不压缩（可安装 zstandard 后重打包）")
+        logger.warning("[PACK] zstandard not installed, writing uncompressed tiles")
+        return None
+    return zstd.ZstdCompressor(level=9)
+
+
+def _tile_files(pattern):
+    files = {}
+    for path in sorted(Path(TILE_DIR).glob(pattern)):
+        coord = _parse_tile_name(path)
+        if coord is None:
+            logger.warning("[PACK] Invalid tile name: %s", path)
+            continue
+        idx = _gpk_tile_index(*coord)
+        if idx in files:
+            raise ValueError(f"Duplicate tile: {path} and {files[idx]}")
+        files[idx] = path
+    if not files:
+        raise FileNotFoundError(f"No valid {pattern} tiles in {TILE_DIR}")
+    return files
+
+
+def _write_pack(output_path, magic, files, sources=(), max_size_mb=MAX_PACK_SIZE_MB):
+    """Overlay loose tiles on packs in priority order. Stream blobs in grid order."""
     index = bytearray(_GPK_INDEX_SIZE)
-    data_buf = bytearray()
-    data_count, raw_size = 0, 0
-    for tf in tile_files:
-        parts = tf.stem.split('_')
-        if len(parts) != 2: continue
-        try: lon, lat = int(parts[0]), int(parts[1])
-        except ValueError: continue
-        tile_data = tf.read_bytes()
-        raw_size += len(tile_data)
-        if zstd_cctx is not None:
-            tile_data = zstd_cctx.compress(tile_data)
-        idx = _gpk_tile_index(lat, lon)
-        struct.pack_into("<QQ", index, idx * 16, len(data_buf), len(tile_data))
-        data_buf.extend(tile_data)
-        data_count += 1
-    flags = 1 if zstd_cctx is not None else 0
-    header = struct.pack("<4sHIIIIIIH", magic, 2, _GPK_GRID_W, _GPK_GRID_H,
-                         data_count, len(data_buf), raw_size, flags, 0)
-    packed_size = _GPK_HEADER_SIZE + _GPK_INDEX_SIZE + len(data_buf)
-    if packed_size > MAX_PACK_SIZE_MB * 1024 * 1024:
-        logger.warning(f"[PACK] 输出超出{MAX_PACK_SIZE_MB}MB限制: {packed_size / 1024 / 1024:.1f}MB")
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, 'wb') as f:
-        f.write(header)
-        f.write(index)
-        f.write(data_buf)
-    label = "地形" if magic == _GPK_MAGIC else "人口"
-    logger.info(f"[PACK] {label}: {data_count} 瓦片, {packed_size / 1024 / 1024:.2f} MB → {output_path}")
+    count = raw_size = changed = 0
+    with atomic_output(output_path) as out, ExitStack() as stack:
+        # Close source handles before atomic replace, including in-place updates on Windows.
+        readers = [stack.enter_context(GeoPackReader(p)) for p in sources]
+        if any(r.magic != magic for r in readers):
+            raise ValueError("Cannot combine terrain and population packs")
+        compressor = _compressor() if not readers or readers[0].use_zstd else None
+        flags = int(compressor is not None)
+        out.seek(_DATA_START)
+        for idx in range(_GRID_SIZE):
+            old = encoded = None
+            for reader in readers:
+                blob = reader._read_encoded(idx)
+                if blob is not None:
+                    old = reader._decode(blob)
+                    if reader.flags == flags:
+                        encoded = blob
+                    break
+            if idx in files:
+                raw = files[idx].read_bytes()
+                if old != raw:
+                    encoded = None
+                    changed += 1
+            elif old is not None:
+                raw = old
+            else:
+                continue
+            if not valid_tile_blob(raw, population=magic == _POP_MAGIC):
+                raise ValueError(f"Invalid tile: {files.get(idx, idx)}")
+            if encoded is None:
+                encoded = compressor.compress(raw) if compressor else raw
+            _ENTRY.pack_into(index, idx * _ENTRY.size, out.tell() - _DATA_START, len(encoded))
+            out.write(encoded)
+            raw_size += len(raw)
+            count += 1
+        size = out.tell()
+        out.seek(0)
+        out.write(_HEADER.pack(magic, 2, _GPK_GRID_W, _GPK_GRID_H, count,
+                               size - _DATA_START, raw_size, flags, 0))
+        out.write(index)
+    if size > max_size_mb * 1024 * 1024:
+        logger.warning("[PACK] Output exceeds %s MB", max_size_mb)
+    logger.info("[PACK] %s: %d tiles, %d added/changed, %.2f MB",
+                output_path, count, changed, size / 1024 / 1024)
+
+
+def _pack_tiles_inner(output_path, magic, glob_pattern):
+    _write_pack(output_path, magic, _tile_files(glob_pattern))
 
 
 def pack_tiles(output_path="terrain.dat"):
@@ -121,33 +162,15 @@ def _shard_local_index(lat, lon, lat_min, lon_min, tile_w):
 
 
 def _pack_shards_inner(output_dir, glob_pattern, prefix, kind, shard_degrees=10):
-    tile_dir = Path(TILE_DIR)
-    if not tile_dir.exists():
-        logger.error("[SHARD-PACK] 无瓦片目录")
-        return []
     size = max(1, int(shard_degrees))
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tile_files = []
-    for tf in sorted(tile_dir.glob(glob_pattern)):
-        key = _parse_tile_name(tf)
-        if key is None:
-            continue
-        tile_files.append((key[0], key[1], tf))
-    if not tile_files:
-        logger.warning("[SHARD-PACK] 未找到 %s 文件", glob_pattern)
-        return []
-
-    zstd_cctx = None
-    try:
-        import zstandard as zstd
-        zstd_cctx = zstd.ZstdCompressor(level=9, threads=-1)
-    except ImportError:
-        logger.warning("[SHARD-PACK] zstandard 不可用，shard 将不压缩")
-
     groups = {}
-    for lat, lon, tf in tile_files:
+    for idx, tf in _tile_files(glob_pattern).items():
+        lat, lon = divmod(idx, _GPK_GRID_W)
+        lat, lon = lat - 90, lon - 180
         groups.setdefault(_shard_origin(lat, lon, size), []).append((lat, lon, tf))
+    zstd_cctx = _compressor()
 
     entries = []
     for (lat_min, lon_min), files in sorted(groups.items()):
@@ -159,6 +182,8 @@ def _pack_shards_inner(output_dir, glob_pattern, prefix, kind, shard_degrees=10)
         count = 0
         for lat, lon, tf in files:
             blob = tf.read_bytes()
+            if not valid_tile_blob(blob, population=kind == _SHARD_KIND_POP):
+                raise ValueError(f"Invalid tile: {tf}")
             raw_size += len(blob)
             if zstd_cctx is not None:
                 blob = zstd_cctx.compress(blob)
@@ -177,7 +202,7 @@ def _pack_shards_inner(output_dir, glob_pattern, prefix, kind, shard_degrees=10)
             _SHARD_MAGIC, _SHARD_VERSION, kind, lon_min, lat_min, tile_w, tile_h,
             count, len(index), len(data), raw_size, flags,
         )
-        with path.open("wb") as f:
+        with atomic_output(path) as f:
             f.write(header)
             f.write(index)
             f.write(data)
@@ -193,6 +218,7 @@ def _pack_shards_inner(output_dir, glob_pattern, prefix, kind, shard_degrees=10)
             "data_bytes": len(data),
             "raw_bytes": raw_size,
             "file_bytes": path.stat().st_size,
+            "compression": "zstd-per-tile" if flags else "none",
         })
     return entries
 
@@ -201,7 +227,7 @@ def pack_shards(output_dir="shards", shard_degrees=10, include_population=True):
     """Pack tiles into small geographic shards for lazy game-side loading."""
     entries = []
     entries.extend(_pack_shards_inner(output_dir, "*.qtree", "terrain", _SHARD_KIND_TERRAIN, shard_degrees))
-    if include_population:
+    if include_population and any(Path(TILE_DIR).glob("*.pop")):
         entries.extend(_pack_shards_inner(output_dir, "*.pop", "population", _SHARD_KIND_POP, shard_degrees))
     manifest = {
         "format": "GeoShard",
@@ -209,15 +235,15 @@ def pack_shards(output_dir="shards", shard_degrees=10, include_population=True):
         "shard_degrees": max(1, int(shard_degrees)),
         "header_bytes": _SHARD_HEADER.size,
         "index_entry_bytes": _SHARD_INDEX_ENTRY_SIZE,
-        "compression": "zstd-per-tile" if entries and any(e["data_bytes"] < e["raw_bytes"] for e in entries) else "none",
+        "compression": entries[0]["compression"],
         "global_grid": {"lon_min": -180, "lat_min": -90, "width": 360, "height": 180},
         "shards": entries,
     }
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.json"
-    with manifest_path.open("w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2, sort_keys=True)
+    with atomic_output(manifest_path) as f:
+        f.write(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"))
     total_bytes = sum(e["file_bytes"] for e in entries)
     logger.info(
         "[SHARD-PACK] %d shards, %.2f MB total → %s",
@@ -229,143 +255,102 @@ def pack_shards(output_dir="shards", shard_degrees=10, include_population=True):
 
 
 def incremental_pack(output_path="terrain.dat", max_size_mb=MAX_PACK_SIZE_MB):
-    """增量打包: 仅打包新增/变更瓦片 / Incremental pack: only new/changed tiles"""
-    tile_dir = Path(TILE_DIR)
-    if not tile_dir.exists():
-        logger.error("[PACK] 无瓦片目录")
-        return
-    existing_tiles = set()
-    if os.path.exists(output_path):
-        try:
-            with open(output_path, 'rb') as f:
-                header = f.read(_GPK_HEADER_SIZE)
-                if header[:4] in (_GPK_MAGIC, _POP_MAGIC):
-                    f.seek(_GPK_HEADER_SIZE)
-                    index_data = f.read(_GPK_INDEX_SIZE)
-                    for i in range(_GPK_GRID_W * _GPK_GRID_H):
-                        rel_off, size = struct.unpack_from("<QQ", index_data, i * 16)
-                        if size > 0:
-                            existing_tiles.add(((i // _GPK_GRID_W) - 90, (i % _GPK_GRID_W) - 180))
-        except Exception:
-            existing_tiles = set()
-    current_tiles = set()
-    for qf in tile_dir.glob("*.qtree"):
-        parts = qf.stem.split('_')
-        if len(parts) == 2:
-            try: current_tiles.add((int(parts[1]), int(parts[0])))
-            except ValueError: pass
-    new_tiles = current_tiles - existing_tiles
-    logger.info(f"[PACK-INC] 新增 {len(new_tiles)} 瓦片待打包" if new_tiles else "[PACK-INC] 无新增瓦片")
-    pack_tiles(output_path)
-    if os.path.exists(output_path):
-        size_mb = os.path.getsize(output_path) / 1024 / 1024
-        if size_mb > max_size_mb:
-            logger.warning(f"[PACK] 输出 {output_path} 超出{max_size_mb}MB限制: {size_mb:.1f}MB")
-        else:
-            logger.info(f"[PACK] 输出 {output_path}: {size_mb:.1f}MB (在{max_size_mb}MB限制内)")
+    """Keep pack-only tiles and reuse compressed bytes for unchanged tiles."""
+    sources = [output_path] if Path(output_path).is_file() else []
+    _write_pack(output_path, _GPK_MAGIC, _tile_files("*.qtree"), sources, max_size_mb)
 
 
 def merge_gpk(file1, file2, output_path, expected_magic=_GPK_MAGIC):
-    """合并两个.dat文件 / Merge two .dat files"""
-    with open(file1, 'rb') as f: magic1 = f.read(4)
-    with open(file2, 'rb') as f: magic2 = f.read(4)
-    if magic1 != expected_magic or magic2 != expected_magic:
-        raise ValueError(f"Magic不匹配: {magic1} vs {magic2} (期望 {expected_magic})")
-    with open(file1, 'rb') as f:
-        header1, index1, data1 = f.read(_GPK_HEADER_SIZE), f.read(_GPK_INDEX_SIZE), f.read()
-    with open(file2, 'rb') as f:
-        header2, index2, data2 = f.read(_GPK_HEADER_SIZE), f.read(_GPK_INDEX_SIZE), f.read()
-    merged_index, merged_data, data_count = bytearray(index1), bytearray(data1), 0
-    for i in range(_GPK_GRID_W * _GPK_GRID_H):
-        off = i * 16
-        rel_off2, size2 = struct.unpack_from("<QQ", index2, off)
-        if size2 == 0: continue
-        rel_off1, size1 = struct.unpack_from("<QQ", index1, off)
-        if size1 > 0: continue
-        tile_data = data2[rel_off2:rel_off2 + size2]
-        struct.pack_into("<QQ", merged_index, off, len(merged_data), size2)
-        merged_data.extend(tile_data)
-        data_count += 1
-    flags = struct.unpack_from("<I", header1, 26)[0]
-    new_header = struct.pack("<4sHIIIIIIH", expected_magic, 2, _GPK_GRID_W, _GPK_GRID_H,
-                             data_count, len(merged_data), 0, flags, 0)
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, 'wb') as f:
-        f.write(new_header)
-        f.write(merged_index)
-        f.write(merged_data)
-    logger.info(f"[MERGE] 从 {file2} 合并 {data_count} 瓦片到 {output_path}")
+    """Merge packs. First input wins at overlapping coordinates."""
+    _write_pack(output_path, expected_magic, {}, [file1, file2])
 
-
-# ═══════════════════════════════════════════════════════════════════
-# GeoPack 读取器 / GeoPack Reader
-# ═══════════════════════════════════════════════════════════════════
 
 class GeoPackReader:
-    """.dat包随机访问读取器 / Random-access reader for .dat packs"""
+    """Random access with bounded cache, including during global scans."""
 
     def __init__(self, path):
         self.path = Path(path)
         self.f = self.path.open('rb')
-        header = self.f.read(_GPK_HEADER_SIZE)
-        if len(header) < _GPK_HEADER_SIZE or header[:4] not in (_GPK_MAGIC, _POP_MAGIC):
-            raise ValueError(f"无效的包文件: {self.path}")
-        self.magic = header[:4]
-        self.grid_w, self.grid_h = struct.unpack_from("<II", header, 6)
-        self.data_count = struct.unpack_from("<I", header, 14)[0]
-        self.flags = struct.unpack_from("<I", header, 26)[0]
-        self.use_zstd = bool(self.flags & 1)
+        try:
+            self._load_header()
+        except Exception:
+            self.close()
+            raise
         self._index = None
-        self._tile_cache = {}
-        self._zstd_dctx = None
+        self._tile_cache = OrderedDict()
+
+    def _load_header(self):
+        header = self.f.read(_GPK_HEADER_SIZE)
+        if len(header) != _HEADER.size:
+            raise ValueError(f"Truncated header: {self.path}")
+        (self.magic, version, self.grid_w, self.grid_h, self.data_count,
+         self.data_size, self.raw_size, self.flags, _) = _HEADER.unpack(header)
+        if (self.magic not in (_GPK_MAGIC, _POP_MAGIC) or version != 2
+                or (self.grid_w, self.grid_h) != (_GPK_GRID_W, _GPK_GRID_H)
+                or self.flags not in (0, 1)
+                or os.fstat(self.f.fileno()).st_size != _DATA_START + self.data_size):
+            raise ValueError(f"Invalid GeoPack header or size: {self.path}")
+        self.use_zstd = bool(self.flags)
         if self.use_zstd:
             try:
                 import zstandard as zstd
-                self._zstd_dctx = zstd.ZstdDecompressor()
-            except ImportError:
-                self.use_zstd = False
+            except ImportError as exc:
+                raise RuntimeError("Reading this GeoPack requires zstandard") from exc
+            self._zstd_dctx = zstd.ZstdDecompressor()
 
-    def _load_index(self):
-        if self._index is not None: return
-        self.f.seek(_GPK_HEADER_SIZE)
-        self._index = self.f.read(_GPK_INDEX_SIZE)
+    def _read_encoded(self, idx):
+        if self._index is None:
+            self.f.seek(_GPK_HEADER_SIZE)
+            self._index = self.f.read(_GPK_INDEX_SIZE)
+        rel_off, size = _ENTRY.unpack_from(self._index, idx * _ENTRY.size)
+        if not size:
+            return None
+        if rel_off + size > self.data_size:
+            raise ValueError(f"Tile {idx} outside GeoPack payload")
+        self.f.seek(_DATA_START + rel_off)
+        blob = self.f.read(size)
+        if len(blob) != size:
+            raise ValueError(f"Truncated tile {idx}")
+        return blob
+
+    def _decode(self, blob):
+        return self._zstd_dctx.decompress(blob) if self.use_zstd else blob
 
     def _read_tile(self, lat, lon):
-        key = (lat, lon)
-        if key in self._tile_cache: return self._tile_cache[key]
-        self._load_index()
         idx = _gpk_tile_index(lat, lon)
-        rel_off, size = struct.unpack_from("<QQ", self._index, idx * 16)
-        if size == 0:
-            self._tile_cache[key] = None
-            return None
-        self.f.seek(_GPK_HEADER_SIZE + _GPK_INDEX_SIZE + rel_off)
-        blob = self.f.read(size)
-        if self.use_zstd and self._zstd_dctx:
-            blob = self._zstd_dctx.decompress(blob)
-        self._tile_cache[key] = blob
+        if idx in self._tile_cache:
+            self._tile_cache.move_to_end(idx)
+            return self._tile_cache[idx]
+        encoded = self._read_encoded(idx)
+        blob = self._decode(encoded) if encoded is not None else None
+        self._tile_cache[idx] = blob
+        if len(self._tile_cache) > 128:
+            self._tile_cache.popitem(last=False)
         return blob
 
     def query_terrain(self, lat, lon):
-        lat_int, lon_int = int(np.floor(lat)), int(np.floor(lon))
+        if self.magic != _GPK_MAGIC:
+            raise ValueError("Expected a terrain pack")
+        lat_int, lon_int = floor(lat), floor(lon)
         blob = self._read_tile(lat_int, lon_int)
         if blob is None:
             return None
-        if len(blob) <= 1:
+        if blob == WATER_BYTE:
             return {'is_leaf': True, 'elevation': 0, 'gradient_level': 0, 'zone': ZONE_WATER}
         payload, codec = unwrap_terrain_tile(blob)
         nav = navigate_qtr6 if codec == 'qtr6' else navigate_qtr5
         return nav(payload, lat - lat_int, lon - lon_int)
 
     def query_population(self, lat, lon):
-        lat_int, lon_int = int(np.floor(lat)), int(np.floor(lon))
+        if self.magic != _POP_MAGIC:
+            raise ValueError("Expected a population pack")
+        lat_int, lon_int = floor(lat), floor(lon)
         blob = self._read_tile(lat_int, lon_int)
         if blob is None:
             return None
-        if len(blob) <= 1:
+        if blob == WATER_BYTE:
             return {'is_leaf': True, 'pop_density': 0, 'urban_zone': 0}
-        if len(blob) >= TILE_HEADER_SIZE and blob[:4] in (QTR5_TILE_MAGIC, QTR6_TILE_MAGIC):
-            blob = blob[TILE_HEADER_SIZE:]
+        blob, _ = unwrap_terrain_tile(blob)
         return navigate_qtr5_pop(blob, lat - lat_int, lon - lon_int)
 
     def close(self):
@@ -386,18 +371,48 @@ def _normalize_elevation_result(result):
     return result
 
 
+def _read_payload(directory, lat, lon, suffix):
+    try:
+        return unwrap_terrain_tile((directory / f"{lon}_{lat}.{suffix}").read_bytes())
+    except FileNotFoundError:
+        return None, None
+
+
+class TileReader:
+    """A bounded snapshot cache for one plot or raster export."""
+    def __init__(self, tile_dir=None, cache_size=256):
+        self.directory = Path(TILE_DIR if tile_dir is None else tile_dir)
+        self._load = lru_cache(maxsize=cache_size)(_read_payload) if cache_size else _read_payload
+
+    def query_elevation(self, lat, lon):
+        la, lo = floor(lat), floor(lon)
+        data, codec = self._load(self.directory, la, lo, "qtree")
+        if data is None:
+            return None
+        if data == WATER_BYTE:
+            node = {'is_leaf': True, 'elevation': 0, 'gradient_level': 0, 'zone': ZONE_WATER}
+        else:
+            nav = navigate_qtr6 if codec == 'qtr6' else navigate_qtr5
+            node = nav(data, lat - la, lon - lo)
+        return _normalize_elevation_result(node)
+
+    def query_population(self, lat, lon):
+        la, lo = floor(lat), floor(lon)
+        data, _ = self._load(self.directory, la, lo, "pop")
+        if data is None:
+            return None
+        if data == WATER_BYTE:
+            node = {'is_leaf': True, 'pop_density': 0, 'urban_zone': 0}
+        else:
+            node = navigate_qtr5_pop(data, lat - la, lon - lo)
+        if node is not None:
+            node['urban_name'] = URBAN_NAMES.get(node['urban_zone'], 'Unknown')
+        return node
+
+
 def query_elevation(lat, lon):
-    """从瓦片文件查询海拔 / Query elevation from tile files"""
-    lat_int, lon_int = int(np.floor(lat)), int(np.floor(lon))
-    tile_path = os.path.join(TILE_DIR, f"{lon_int}_{lat_int}.qtree")
-    if not os.path.exists(tile_path): return None
-    if os.path.getsize(tile_path) <= 1:
-        return _normalize_elevation_result({'is_leaf': True, 'elevation': 0, 'gradient_level': 0, 'zone': ZONE_WATER})
-    with open(tile_path, 'rb') as f:
-        raw = f.read()
-    data, codec = unwrap_terrain_tile(raw)
-    node = (navigate_qtr6 if codec == 'qtr6' else navigate_qtr5)(data, lat - lat_int, lon - lon_int)
-    return _normalize_elevation_result(node)
+    """Read the latest loose tile, including changes since the last call."""
+    return TileReader(cache_size=0).query_elevation(lat, lon)
 
 
 def query_elevation_pack(lat, lon, pack_path="terrain.dat"):
@@ -408,19 +423,7 @@ def query_elevation_pack(lat, lon, pack_path="terrain.dat"):
 
 
 def query_population(lat, lon):
-    """从瓦片文件查询人口 / Query population from tile files"""
-    lat_int, lon_int = int(np.floor(lat)), int(np.floor(lon))
-    tile_path = os.path.join(TILE_DIR, f"{lon_int}_{lat_int}.pop")
-    if not os.path.exists(tile_path): return None
-    if os.path.getsize(tile_path) <= 1:
-        return {'pop_density': 0, 'urban_zone': 0, 'urban_name': URBAN_NAMES.get(0, 'Unknown')}
-    with open(tile_path, 'rb') as f:
-        raw = f.read()
-    data = raw[TILE_HEADER_SIZE:] if raw[:4] in (QTR5_TILE_MAGIC, QTR6_TILE_MAGIC) else raw
-    node = navigate_qtr5_pop(data, lat - lat_int, lon - lon_int)
-    if node is None: return None
-    node['urban_name'] = URBAN_NAMES.get(node.get('urban_zone', 0), 'Unknown')
-    return node
+    return TileReader(cache_size=0).query_population(lat, lon)
 
 
 def query_population_pack(lat, lon, pack_path="population.dat"):

@@ -13,11 +13,19 @@ uses a signed 11-bit elevation code so negative land elevations survive.
 import math
 import struct
 import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
 # ── Constants ──────────────────────────────────────────────────────
+
+# Source checkouts keep assets at the repository root. Wheels include
+# them under geo_baker_pkg/data so installed CLI tools work from any cwd.
+DATA_DIR = Path(__file__).resolve().parent / "data"
+if not DATA_DIR.is_dir():
+    DATA_DIR = DATA_DIR.parent.parent / "data"
 
 TILE_DIR = os.environ.get("GEO_BAKER_TILE_DIR", "tiles")
 LOG_FILE = os.environ.get("GEO_BAKER_LOG_FILE", "logs/bake.log")
@@ -292,7 +300,7 @@ def _build_quadtree(arrays, should_split_fn, emit_leaf_fn,
             stats[key] = int(stats.get(key, 0)) + int(amount)
 
     def _rec(arrs, depth, budget):
-        if arrs[0].shape[0] <= 2 or arrs[0].shape[1] <= 2 or budget < 5:
+        if depth >= max_depth or arrs[0].shape[0] <= 2 or arrs[0].shape[1] <= 2 or budget < 5:
             if budget < 5:
                 _stat('budget_stop')
             emit_leaf_fn(arrs, nodes)
@@ -427,7 +435,7 @@ def build_adaptive_tree(dem, zone, pop=None, max_depth=9,
         return False
 
     def _leaf(arrs, nodes):
-        d, z, p, gi = arrs[0], arrs[1], arrs[2], arrs[3]
+        d, z, _, gi = arrs
         zv = int(np.argmax(np.bincount(z.ravel().astype(int))))
         # Zone cleanup has already happened before tree building.  Do not infer
         # land from positive elevation here: high-altitude lakes and rivers are
@@ -474,59 +482,71 @@ def build_adaptive_pop_tree(pop, urban, max_depth=9,
 
 def _navigate(nodes_raw, frac_lat, frac_lon, decode_fn):
     nc = len(nodes_raw) // 2
-    if nc < 1:
+    if nc < 1 or len(nodes_raw) % 2:
         return None
-    pos = 0
+    if nc > 1 and struct.unpack_from('<H', nodes_raw)[0] != nc:
+        return None
+    pos, end = 0, nc
     for _ in range(20):
-        if pos >= nc:
+        if pos >= end:
             return None
-        node = decode_fn(nodes_raw[pos * 2:pos * 2 + 2])
-        if node['is_leaf']:
-            return node
+        # Only the selected leaf needs a decoded dict. Sibling jumps use
+        # the common 16-bit layout of terrain and population trees.
+        word = struct.unpack_from('<H', nodes_raw, pos * 2)[0]
+        if word & 0x8000:
+            return decode_fn(nodes_raw[pos * 2:pos * 2 + 2])
+        if word < 5 or word % 4 != 1 or pos + word > end:
+            return None
+        end = pos + word
+        pos += 1
         q = (1 if frac_lon >= 0.5 else 0) + (2 if frac_lat < 0.5 else 0)
-        cp = pos + 1
         for _ in range(q):
-            if cp >= nc:
+            if pos >= end:
                 return None
-            c = decode_fn(nodes_raw[cp * 2:cp * 2 + 2])
-            cp += 1 if c['is_leaf'] else c['subtree_size']
-        pos = cp
+            sibling = struct.unpack_from('<H', nodes_raw, pos * 2)[0]
+            if sibling & 0x8000:
+                pos += 1
+            elif sibling >= 5 and sibling % 4 == 1:
+                pos += sibling
+            else:
+                return None
         frac_lat = (frac_lat % 0.5) * 2
         frac_lon = (frac_lon % 0.5) * 2
     return None
 
 
-def _navigate_terrain(nodes_raw, frac_lat, frac_lon, decode_fn):
-    nc = len(nodes_raw) // 2
-    if nc > 1:
-        root = decode_fn(nodes_raw[0:2])
-        if not root['is_leaf'] and root.get('subtree_size', 0) != nc:
-            return None
-    return _navigate(nodes_raw, frac_lat, frac_lon, decode_fn)
-
-
 def navigate_qtr5(nodes_raw, frac_lat, frac_lon):
-    return _navigate_terrain(nodes_raw, frac_lat, frac_lon, decode_node_16)
+    return _navigate(nodes_raw, frac_lat, frac_lon, decode_node_16)
 
 
 def navigate_qtr6(nodes_raw, frac_lat, frac_lon):
-    return _navigate_terrain(nodes_raw, frac_lat, frac_lon, decode_node_qtr6)
+    return _navigate(nodes_raw, frac_lat, frac_lon, decode_node_qtr6)
 
 
 def navigate_qtr5_pop(nodes_raw, frac_lat, frac_lon):
-    nc = len(nodes_raw) // 2
-    if nc > 1:
-        root = decode_pop_leaf_node(nodes_raw[0:2])
-        if not root['is_leaf'] and root.get('subtree_size', 0) != nc:
-            return None
     return _navigate(nodes_raw, frac_lat, frac_lon, decode_pop_leaf_node)
 
 
 # ── Tile I/O & Verification ───────────────────────────────────────
 
+@contextmanager
+def atomic_output(path):
+    """Publish only a fully written file, on the same filesystem."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            yield f
+            f.close()
+            tmp.replace(dest)
+        finally:
+            f.close()
+            tmp.unlink(missing_ok=True)
+
+
 def write_tile_binary(data, path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'wb') as f:
+    with atomic_output(path) as f:
         f.write(data)
 
 
@@ -538,17 +558,39 @@ def write_water_tile(path):
 
 
 def verify_tile(tile_data, decode_fn):
-    """Verify quadtree: root subtree_size matches, sample navigations hit leaves."""
-    nc = len(tile_data) // 2
-    if nc == 0: return False
-    if nc == 1: return decode_fn(tile_data[0:2])['is_leaf']
-    root = decode_fn(tile_data[0:2])
-    if root['is_leaf']: return True
-    if root.get('subtree_size', 0) != nc: return False
-    for fl, flo in [(0.25, 0.25), (0.75, 0.75), (0.5, 0.5), (0.1, 0.9)]:
-        r = _navigate(tile_data, fl, flo, decode_fn)
-        if r is None or not r.get('is_leaf'): return False
-    return True
+    """Check the entire DFS tree, including all four children of each branch."""
+    # Both codecs have the same leaf flag and 15-bit subtree length. Validate
+    # structure without allocating a decoded dict for every leaf.
+    n = len(tile_data) // 2
+    if not n or n > 0x7fff or len(tile_data) % 2:
+        return False
+    if n == 1:
+        return bool(decode_fn(tile_data)['is_leaf'])
+    if n % 4 != 1:
+        return False
+    nodes = np.frombuffer(tile_data, dtype='<u2')
+    branches = np.flatnonzero(nodes < 0x8000)
+    if len(branches) != (n - 1) // 4 or int(nodes[0]) != n:
+        return False
+    # Each jump skips one complete child. Requiring all child spans to be
+    # positive and the four jumps to match the stored size proves nesting.
+    sizes = np.where(nodes < 0x8000, nodes, 1)
+    if np.any(sizes[branches] < 5):
+        return False
+    ends = branches + 1
+    for _ in range(4):
+        if np.any(ends >= n):
+            return False
+        ends += sizes[ends]
+    return bool(np.all(ends == branches + sizes[branches]))
+
+
+def valid_tile_blob(raw, population=False):
+    if raw == WATER_BYTE:
+        return True
+    payload, codec = unwrap_terrain_tile(raw)
+    decode = decode_node_qtr6 if codec == 'qtr6' else decode_node_16
+    return verify_tile(payload, decode_pop_leaf_node if population else decode)
 
 
 # ── Backward Compatibility ────────────────────────────────────────

@@ -1,11 +1,11 @@
 [build-system]
 requires = ["setuptools>=64", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "geo-baker"
-version = "1.0.0"
-description = "Global geodata pipeline: bake DEM + population + land cover into compact binary quadtree tiles"
+version = "2.0.0a2"
+description = "Bake real-world terrain, land cover and population into aligned game maps"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
@@ -13,22 +13,34 @@ authors = [
     {name = "GeoBaker contributors"},
 ]
 dependencies = [
-    "numpy",
+    "numpy>=1.22",
+    "requests>=2.26",
+    "rasterio>=1.3",
+    "Pillow>=9.1",
+    "zstandard>=0.19",
+]
+
+[project.optional-dependencies]
+legacy = [
     "scipy",
-    "requests",
     "aiohttp",
     "pystac-client",
     "planetary-computer",
-    "rasterio",
-    "zstandard",
-    "Pillow",
     "matplotlib",
     "tifffile",
     "shapely",
 ]
 
 [project.scripts]
+geobaker = "geobaker.__main__:main"
 geo-baker = "geo_baker_pkg.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["geo_baker_pkg*"]
+[tool.setuptools]
+packages = ["geobaker", "geo_baker_pkg", "geo_baker_pkg.data"]
+
+[tool.setuptools.package-dir]
+"geo_baker_pkg.data" = "data"
+
+[tool.setuptools.package-data]
+geobaker = ["viewer.html"]
+"geo_baker_pkg.data" = ["land_tiles.json", "global_cities.json"]

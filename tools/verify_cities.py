@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from geo_baker_pkg.core import TILE_DIR, ZONE_WATER, URBAN_NONE, URBAN_COMMERCIAL
+from geo_baker_pkg.core import TILE_DIR, ZONE_WATER
 from geo_baker_pkg.io import query_elevation, query_population
 
 
@@ -66,10 +66,10 @@ def verify_city(city, sample_grid=1, sample_radius=0.02):
     elev_result = center[2]
     pop_result = center[3]
 
-    if elev_result is None:
+    if elev_result is None or pop_result is None:
         return {'name': name, 'lat': lat, 'lon': lon, 'pop': pop,
                 'status': 'no_data', 'zone': -1, 'elev': -1,
-                'pop_density': 0, 'issue': '无海拔数据(瓦片损坏/旧格式/查询失败)'}
+                'pop_density': 0, 'issue': '地形或人口数据缺失或无法解码'}
 
     zone = elev_result.get('zone', -1)
     elev = elev_result.get('elevation', -1)
@@ -116,6 +116,8 @@ def verify_city(city, sample_grid=1, sample_radius=0.02):
 
 
 def main():
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description='验证全球城市数据质量')
     parser.add_argument('--cities', type=str, default='data/global_cities.json', help='城市JSON路径')
     parser.add_argument('--limit', type=int, default=0, help='限制验证城市数量(0=全部)')
@@ -172,15 +174,18 @@ def main():
     print(f"\n  {'='*70}")
     print(f"  统计: ✅ OK={ok_count}  ⚠️ 警告={warn_count}  ❌ 问题={bad_count}  "
           f"❓无数据={no_data_count}  📭缺瓦片={miss_count}")
-    print(f"  总计: {len(results)} / {len(cities)} 个城市已验证")
+    checked = ok_count + warn_count + bad_count
+    print(f"  总计: {checked} / {len(cities)} 个城市有可核验数据")
 
     if bad_count > 0:
         print(f"\n  ❌ 有 {bad_count} 个城市存在严重问题（水域+高人口）")
-        print(f"  建议运行: python -m geo_baker_pkg --fix-coastal")
+        print("  建议运行: python -m geo_baker_pkg --fix-coastal")
     elif warn_count > 0:
         print(f"\n  ⚠️  有 {warn_count} 个城市存在警告（水域+低人口）")
+    elif checked:
+        print("\n  ✅ 已核验城市中未发现严重水陆冲突")
     else:
-        print(f"\n  ✅ 无严重水陆冲突（水域+高人口）")
+        print("\n  没有可核验的城市数据。")
     if miss_count > 0:
         print(f"  📭 有 {miss_count} 个城市所在格尚未烘焙 `.qtree`，可运行 `python -m geo_baker_pkg --global` 或按区域烘焙。")
 

@@ -20,11 +20,10 @@ from concurrent.futures import (
     as_completed,
     wait,
     FIRST_COMPLETED,
-    CancelledError,
 )
 
 from .core import (
-    TILE_DIR, STAC_PC, STAC_E84,
+    DATA_DIR, TILE_DIR, STAC_PC, STAC_E84,
     OPEN_ELEVATION_URL, WORLDPOP_ARCGIS_URL,
     ZONE_WATER, ZONE_NATURAL, ESA_TO_ZONE, ESA_URBAN_CLASS, ESA_WATER_CLASS,
     _POP_NOISE_FLOOR, TARGET_SIZE, MAX_NODES, WATER_BYTE, DEFAULT_TERRAIN_CODEC,
@@ -32,7 +31,7 @@ from .core import (
     navigate_qtr5, navigate_qtr6, navigate_qtr5_pop,
     decode_node_16, decode_node_qtr6, decode_pop_leaf_node,
     write_tile_binary, write_water_tile, wrap_terrain_tile, unwrap_terrain_tile,
-    verify_tile,
+    verify_tile, valid_tile_blob,
 )
 
 logger = logging.getLogger('geo_baker')
@@ -46,7 +45,7 @@ DEFAULT_POP_NODE_CAP = max(2000, min(MAX_NODES, int(os.environ.get("GEO_BAKER_PO
 _land_tile_cache = None
 _LAND_INDEX_CACHE_FILE = os.environ.get(
     "GEO_BAKER_LAND_INDEX_CACHE",
-    os.path.join(os.path.dirname(__file__), "..", "data", "land_tiles.json"),
+    str(DATA_DIR / "land_tiles.json"),
 )
 
 # If the STAC-derived land set is smaller than this, do not trust is_likely_ocean for bulk fixes
@@ -61,7 +60,7 @@ def _load_land_tile_cache():
     try:
         with p.open(encoding="utf-8") as f:
             payload = json.load(f)
-        tiles = payload.get("tiles", payload)
+        tiles = payload.get("tiles", []) if isinstance(payload, dict) else payload
         land = {(int(la), int(lo)) for la, lo in tiles}
         if land:
             logger.info("[LAND-INDEX] Loaded %s cells from %s", len(land), p)
@@ -292,7 +291,7 @@ def _fetch_stac_raster(stac_url, collection, bbox, asset_keys=("data", "DEM"),
 
 # ── DEM Source Ranking ─────────────────────────────────────────────
 
-_DEM_SPEED_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "dem_speed.json")
+_DEM_SPEED_FILE = os.environ.get("GEO_BAKER_DEM_SPEED_FILE", "data/dem_speed.json")
 _DEM_SOURCES = [(STAC_E84, "cop-dem-glo-30"), (STAC_PC, "cop-dem-glo-30")]
 
 
@@ -325,7 +324,9 @@ def _ranked_dem_sources():
     try:
         import json
         with open(_DEM_SPEED_FILE) as f:
-            return [(r["url"], r["collection"]) for r in json.load(f) if r["mbps"] > 0]
+            ranked = [(r["url"], r["collection"]) for r in json.load(f) if r["mbps"] > 0]
+            # A slow or failed speed test must not disable a DEM source forever.
+            return ranked + [source for source in _DEM_SOURCES if source not in ranked]
     except Exception:
         return _DEM_SOURCES
 
@@ -335,7 +336,7 @@ def _ranked_dem_sources():
 def _is_empty(data):
     if data is None: return True
     a = np.asarray(data)
-    return a.size == 0 or (float(np.nanmax(a)) == 0.0 and float(np.nanmin(a)) == 0.0)
+    return not np.any(np.isfinite(a) & (a != 0))
 
 
 _terrarium_session = None
@@ -395,35 +396,31 @@ def _fetch_terrarium_tile(zoom, x, y):
 
 
 def _download_terrarium_dem(lat, lon, zoom=10, target_size=512):
-    """Fallback DEM from Mapzen/Terrarium XYZ tiles. Includes bathymetry (<0)."""
-    try:
-        lats = lat + (np.arange(target_size, dtype=np.float32) + 0.5) / target_size
-        lons = lon + (np.arange(target_size, dtype=np.float32) + 0.5) / target_size
-        corners = [(lon, lat), (lon + 1, lat), (lon, lat + 1), (lon + 1, lat + 1)]
-        xs, ys = zip(*[_terrarium_tile_xy(lo, la, zoom) for lo, la in corners])
-        for tx in range(min(xs), max(xs) + 1):
-            for ty in range(min(ys), max(ys) + 1):
-                _fetch_terrarium_tile(zoom, tx, ty)
-        out = np.zeros((target_size, target_size), dtype=np.float32)
-        ok = np.zeros((target_size, target_size), dtype=bool)
-        for i, la in enumerate(lats):
-            for j, lo in enumerate(lons):
-                px, py = _terrarium_pixel_xy(float(lo), float(la), zoom)
-                tx, ty = int(px // 256), int(py // 256)
-                tile = _fetch_terrarium_tile(zoom, tx, ty)
-                if tile is None:
-                    continue
-                ix = max(0, min(255, int(px - tx * 256)))
-                iy = max(0, min(255, int(py - ty * 256)))
-                out[i, j] = tile[iy, ix]
-                ok[i, j] = True
-        if not np.any(ok):
-            return None
-        if np.count_nonzero(ok) < ok.size:
-            out[~ok] = 0
-        return out
-    except Exception:
+    """North-up Terrarium raster. Fetch each XYZ tile at most once per request."""
+    # Mercator cannot represent the polar caps. Do not duplicate the last
+    # valid row or request out-of-range XYZ tiles there.
+    if lat < -85 or lat + 1 > 85:
         return None
+    centers = (np.arange(target_size, dtype=np.float64) + 0.5) / target_size
+    lats = lat + 1 - centers
+    lons = lon + centers
+    scale = (2 ** zoom) * 256
+    px = (lons + 180) / 360 * scale
+    py = (1 - np.arcsinh(np.tan(np.radians(lats))) / np.pi) / 2 * scale
+    tx, ix = np.divmod(px.astype(int), 256)
+    ty, iy = np.divmod(py.astype(int), 256)
+    out = np.zeros((target_size, target_size), dtype=np.float32)
+    found = False
+    for x in np.unique(tx):
+        cols = np.flatnonzero(tx == x)
+        for y in np.unique(ty):
+            tile = _fetch_terrarium_tile(zoom, int(x), int(y))
+            if tile is None:
+                continue
+            rows = np.flatnonzero(ty == y)
+            out[np.ix_(rows, cols)] = tile[np.ix_(iy[rows], ix[cols])]
+            found = True
+    return out if found else None
 
 
 def _download_dem(lat, lon, max_conn=200):
@@ -438,7 +435,7 @@ def _download_dem(lat, lon, max_conn=200):
             continue
     try:
         dem = _download_terrarium_dem(lat, lon)
-        if dem is not None and dem.size:
+        if not _is_empty(dem):
             return dem
     except Exception:
         pass
@@ -477,7 +474,7 @@ def _download_pop(lat, lon):
             from io import BytesIO
             with rasterio.open(BytesIO(resp.content)) as ds:
                 data = ds.read(1)
-                return np.clip(np.where(data == -9999, 0, data), 0, None)
+                return np.where(np.isfinite(data) & (data > 0), data, 0)
     except Exception:
         pass
     return None
@@ -507,8 +504,12 @@ def _concurrent_download(lat, lon, max_conn=200):
         threading.Thread(target=_dl, args=('pop', _download_pop, lat, lon)),
         threading.Thread(target=_dl, args=('esa', _download_esa, lat, lon)),
     ]
-    for t in threads: t.start()
-    for t in threads: t.join(timeout=120)
+    deadline = time.monotonic() + 120
+    for t in threads:
+        t.daemon = True
+        t.start()
+    for t in threads:
+        t.join(timeout=max(0, deadline - time.monotonic()))
     return results.get('dem'), results.get('pop'), results.get('esa')
 
 
@@ -724,8 +725,7 @@ def _compute_tile(lat, lon, dem, pop, zone, urban):
     )
     terrain_decode = decode_node_qtr6 if DEFAULT_TERRAIN_CODEC == 'qtr6' else decode_node_16
     if not verify_tile(terrain, terrain_decode):
-        logger.error(f"[VERIFY] {lon}_{lat}: terrain tree FAILED verification")
-    write_tile_binary(wrap_terrain_tile(terrain, DEFAULT_TERRAIN_CODEC), qtree_path)
+        raise ValueError(f"[VERIFY] {lon}_{lat}: invalid terrain tree")
     nc = len(terrain) // 2
     if nc >= terrain_budget - 64:
         logger.warning(f"[BUDGET] {lon}_{lat}: terrain nodes near budget ({nc}/{terrain_budget})")
@@ -734,11 +734,15 @@ def _compute_tile(lat, lon, dem, pop, zone, urban):
     if pop is not None:
         pop_tree = build_adaptive_pop_tree(pop, urban, max_nodes=pop_budget)
         if not verify_tile(pop_tree, decode_pop_leaf_node):
-            logger.error(f"[VERIFY] {lon}_{lat}: pop tree FAILED verification")
-        write_tile_binary(pop_tree, pop_path)
+            raise ValueError(f"[VERIFY] {lon}_{lat}: invalid population tree")
         pnc = len(pop_tree) // 2
         if pnc >= pop_budget - 64:
             logger.warning(f"[BUDGET] {lon}_{lat}: pop nodes near budget ({pnc}/{pop_budget})")
+
+    # Finish and validate both layers before publishing either one.
+    if pop is not None:
+        write_tile_binary(pop_tree, pop_path)
+    write_tile_binary(wrap_terrain_tile(terrain, DEFAULT_TERRAIN_CODEC), qtree_path)
 
     split_detail = (
         f"split=elev:{split_stats.get('split_elevation', 0)} "
@@ -759,13 +763,28 @@ def _bake_tile_core(lat, lon, offline=False, max_conn=200,
                     skip_ocean=True, no_data_water=False):
     t0 = time.time()
 
+    if not (-90 <= lat < 90 and -180 <= lon < 180):
+        raise ValueError(f"Tile outside global grid: {lon},{lat}")
+    if offline:
+        return _cached_tile(lat, lon)
+
+    terrain_path = Path(_tile_paths(lat, lon)[0])
+    existing_land = terrain_path.is_file() and terrain_path.stat().st_size > 1
+
+    def ocean_result():
+        # All-zero coverage or a transient download error must not erase a
+        # previous data tile. --no-data-water is an explicit override.
+        if existing_land and not no_data_water:
+            return {'status': 'no_data', 'nodes': 0, 'detail': 'preserved existing terrain'}
+        _write_water(lat, lon)
+        return {'status': 'ocean', 'nodes': 0}
+
     if skip_ocean and is_likely_ocean(lat, lon):
         esa = _download_esa(lat, lon)
         if esa is not None:
             zg, _ = _build_zone_grid(esa)
-            if np.count_nonzero(zg == ZONE_WATER) / max(zg.size, 1) > 0.95:
-                _write_water(lat, lon)
-                return {'status': 'ocean', 'nodes': 0}
+            if zg.size and np.all(zg == ZONE_WATER):
+                return ocean_result()
             if abs(lat) >= 80:
                 return {'status': 'no_data', 'nodes': 0}
         else:
@@ -776,18 +795,25 @@ def _bake_tile_core(lat, lon, offline=False, max_conn=200,
     dem, pop, esa = _concurrent_download(lat, lon, max_conn)
     dl_t = time.time() - t0
 
-    if dem is None:
+    if dem is None or not dem.size or not np.all(np.isfinite(dem)):
         if no_data_water:
             _write_water(lat, lon)
             return {'status': 'ocean', 'nodes': 0}
         if esa is None: esa = _download_esa(lat, lon)
         if esa is not None:
             zg, _ = _build_zone_grid(esa)
-            if np.count_nonzero(zg == ZONE_WATER) / max(zg.size, 1) > 0.95:
-                _write_water(lat, lon)
-                return {'status': 'ocean', 'nodes': 0}
+            if zg.size and np.all(zg == ZONE_WATER):
+                return ocean_result()
         return {'status': 'no_data', 'nodes': 0}
 
+    # A missing population download is not evidence of an uninhabited tile.
+    # Never replace a known tile with invented all-natural coverage.
+    if esa is None and (existing_land or not np.any(dem > 0)):
+        return {'status': 'no_data', 'nodes': 0, 'detail': 'missing land cover'}
+    if esa is not None and esa.size and np.all((esa == ESA_WATER_CLASS) | (esa == 0)):
+        return ocean_result()
+    if pop is None:
+        return {'status': 'no_data', 'nodes': 0, 'detail': 'missing population'}
     zone, urban, explicit_water, explicit_land, no_coverage = _build_zone_layers(esa)
     aligned = align_tile_data(dem, pop, zone, urban, explicit_water, explicit_land, no_coverage)
     if len(aligned) == 4:
@@ -801,10 +827,10 @@ def _bake_tile_core(lat, lon, offline=False, max_conn=200,
         dem, pop, zone, urban, explicit_water, explicit_land, no_coverage = aligned
     dem = patch_dem_zero_holes(lat, lon, dem)
     fix_water_consistency(dem, pop, zone, urban, explicit_water)
-    if np.count_nonzero(zone == ZONE_WATER) / max(zone.size, 1) > 0.995:
-        _write_water(lat, lon)
-        return {'status': 'ocean', 'nodes': 0,
-                'timings': {'download': dl_t, 'quadtree': 0.0, 'total': time.time() - t0}}
+    if np.all(zone == ZONE_WATER):
+        result = ocean_result()
+        result['timings'] = {'download': dl_t, 'quadtree': 0.0, 'total': time.time() - t0}
+        return result
 
     qt0 = time.time()
     result = _compute_tile(lat, lon, dem, pop, zone, urban)
@@ -833,8 +859,17 @@ def _bake_tile_worker(lat, lon, offline=False, max_conn=200,
 
 def bake_tile(lat, lon, offline=False, max_conn=200, skip_ocean=True,
               no_data_water=False):
-    return _bake_tile_core(lat, lon, offline=offline, max_conn=max_conn,
-                           skip_ocean=skip_ocean, no_data_water=no_data_water)
+    if offline:
+        return _bake_tile_core(lat, lon, offline=True)
+    try:
+        result = _bake_tile_core(lat, lon, max_conn=max_conn, skip_ocean=skip_ocean,
+                                 no_data_water=no_data_water)
+    except Exception:
+        if -90 <= lat < 90 and -180 <= lon < 180:
+            _update_retry(lat, lon, {'status': 'error'})
+        raise
+    _update_retry(lat, lon, result)
+    return result
 
 
 # ── Batch Processing ──────────────────────────────────────────────────
@@ -886,19 +921,11 @@ def _run_tile_batch(tile_list, workers, max_conn, start_time,
     def _consume_future(fut, la, lo):
         nonlocal done, node_sum, dl_sum, qt_sum
         try:
-            if fut.cancelled():
-                stats['error'] = stats.get('error', 0) + 1
-                logger.warning(f"[{phase_label}] cancelled {lo}_{la} (idle watchdog)")
-                return
             r = fut.result()
-        except CancelledError:
-            stats['error'] = stats.get('error', 0) + 1
-            logger.warning(f"[{phase_label}] cancelled {lo}_{la} (idle watchdog)")
-            return
         except Exception as e:
-            stats['error'] = stats.get('error', 0) + 1
             logger.error(f"[{phase_label}] future error {lo}_{la}: {e}")
-            return
+            r = {'status': 'error', 'detail': str(e)}
+        _update_retry(la, lo, r)
         s = r.get('status', 'error')
         stats[s] = stats.get(s, 0) + 1
         t = r.get('timings', {})
@@ -910,37 +937,36 @@ def _run_tile_batch(tile_list, workers, max_conn, start_time,
         if done % 5 == 0 or done == total:
             _progress_line()
 
+    if not total:
+        return stats
     pool = ProcessPoolExecutor(max_workers=workers)
+    # Avoid allocating 64,800 futures and queuing an entire globe up front.
+    remaining = iter(tile_list)
+    pending = {}
     try:
-        future_to_tile = {
-            pool.submit(_bake_tile_worker, la, lo, False, max_conn, skip_ocean, no_data_water): (la, lo)
-            for la, lo in tile_list
-        }
-        if idle_timeout_s <= 0:
-            for fut in as_completed(future_to_tile):
-                la, lo = future_to_tile[fut]
-                _consume_future(fut, la, lo)
-        else:
-            pending = set(future_to_tile.keys())
-            while pending:
-                done_set, pending = wait(
-                    pending, timeout=idle_timeout_s, return_when=FIRST_COMPLETED
-                )
-                if not done_set:
-                    n_left = len(pending)
-                    logger.error(
-                        f"[{phase_label}] No tile finished in {idle_timeout_s}s "
-                        f"(possible hung worker / network). Cancelling {n_left} pending futures "
-                        f"(running workers may still spin until pool shutdown). "
-                        f"Re-run with --retry-errors, smaller --bbox, or --tile-timeout 0 to disable watchdog."
-                    )
-                    for f in list(pending):
-                        f.cancel()
-                    stats['error'] = stats.get('error', 0) + n_left
+        while True:
+            while len(pending) < 2 * workers:
+                tile = next(remaining, None)
+                if tile is None:
                     break
-                for fut in done_set:
-                    la, lo = future_to_tile[fut]
-                    _consume_future(fut, la, lo)
+                la, lo = tile
+                fut = pool.submit(_bake_tile_worker, la, lo, False, max_conn, skip_ocean, no_data_water)
+                pending[fut] = tile
+            if not pending:
+                break
+            completed, _ = wait(pending, timeout=idle_timeout_s if idle_timeout_s > 0 else None,
+                                return_when=FIRST_COMPLETED)
+            if not completed:
+                logger.error("[%s] Idle for %ss. %d unfinished tiles. Re-run the same area to resume.",
+                             phase_label, idle_timeout_s, total - done)
+                for f in pending:
+                    f.cancel()
+                if hasattr(pool, "terminate_workers"):
+                    pool.terminate_workers()
+                stats['error'] += total - done
+                break
+            for fut in completed:
+                _consume_future(fut, *pending.pop(fut))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -959,121 +985,124 @@ def _run_tile_batch(tile_list, workers, max_conn, start_time,
 
 # ── Public API ─────────────────────────────────────────────────────
 
-def bake_region(lat_min, lat_max, lon_min, lon_max, offline=False,
-                workers=16, max_conn=120, split=None, skip_existing=True,
-                idle_timeout_s=None, skip_ocean=True, no_data_water=False):
+def _update_retry(lat, lon, result):
+    """Record failures even when neither tile was created. Never flag offline checks."""
+    path = Path(TILE_DIR) / ".retry" / f"{lon}_{lat}.retry"
+    if result['status'] in ('error', 'no_data', 'no_land'):
+        write_tile_binary(result['status'].encode('ascii'), path)
+    elif path.exists():
+        path.unlink(missing_ok=True)
+
+
+def _cached_tile(lat, lon):
+    """Only a complete, structurally valid pair counts as cached."""
+    terrain, population = map(Path, _tile_paths(lat, lon))
+    try:
+        raw = terrain.read_bytes()
+        pop = population.read_bytes()
+    except FileNotFoundError:
+        return {'status': 'no_data', 'nodes': 0}
+    if (not valid_tile_blob(raw) or not valid_tile_blob(pop, population=True)
+            or (raw == WATER_BYTE) != (pop == WATER_BYTE)):
+        return {'status': 'no_data', 'nodes': 0, 'detail': 'invalid tile pair'}
+    if raw == WATER_BYTE:
+        return {'status': 'water', 'nodes': 0}
+    return {'status': 'ok', 'nodes': len(unwrap_terrain_tile(raw)[0]) // 2}
+
+
+def _local_ocean_check():
+    """Never build a remote STAC index during planning or diagnostics."""
+    land = _land_tile_cache if _land_tile_cache is not None else _load_land_tile_cache()
+    trusted = land is not None and len(land) >= MIN_LAND_INDEX_TILES_TRUST
+    return lambda lat, lon: trusted and (lat, lon) not in land
+
+
+def _grid_tiles(lat_min, lat_max, lon_min, lon_max, split=None):
     lat_lo, lat_hi = sorted((float(lat_min), float(lat_max)))
     lon_lo, lon_hi = sorted((float(lon_min), float(lon_max)))
-    # Convert bbox to half-open integer tile ranges and clamp to global grid:
-    # lat in [-90, 90), lon in [-180, 180)
-    lat_start = max(-90, int(np.floor(lat_lo)))
-    lat_end = min(90, int(np.ceil(lat_hi)))
-    lon_start = max(-180, int(np.floor(lon_lo)))
-    lon_end = min(180, int(np.ceil(lon_hi)))
-    if lat_start >= lat_end or lon_start >= lon_end:
-        logger.warning(
-            f"[REGION] Empty bbox after clamp: "
-            f"input=({lon_min},{lat_min},{lon_max},{lat_max}) "
-            f"-> lon[{lon_start},{lon_end}) lat[{lat_start},{lat_end})"
-        )
-        return
-    tiles = [(la, lo) for la in range(lat_start, lat_end)
-             for lo in range(lon_start, lon_end)]
+    if not all(map(math.isfinite, (lat_lo, lat_hi, lon_lo, lon_hi))):
+        raise ValueError("Non-finite bounding box")
+    if lat_lo == lat_hi or lon_lo == lon_hi:
+        return []
+    tiles = [(la, lo)
+             for la in range(max(-90, math.floor(lat_lo)), min(90, math.ceil(lat_hi)))
+             for lo in range(max(-180, math.floor(lon_lo)), min(180, math.ceil(lon_hi)))]
     if split:
         n, m = split
         tiles = tiles[m - 1::n]
-    logger.info(
-        f"[REGION] Total: {len(tiles)} "
-        f"(lon[{lon_start},{lon_end}) lat[{lat_start},{lat_end}))"
-    )
-    if skip_existing:
-        before = len(tiles)
-        existing = set()
-        td = Path(TILE_DIR)
-        if td.exists():
-            for qf in td.glob("*.qtree"):
-                parts = qf.stem.split('_')
-                if len(parts) != 2:
-                    continue
-                try:
-                    lon_i, lat_i = int(parts[0]), int(parts[1])
-                    key = (lat_i, lon_i)
-                except ValueError:
-                    continue
-                pp = td / f"{parts[0]}_{parts[1]}.pop"
-                if not pp.exists():
-                    continue
-                # Do not treat suspicious land-water placeholders as "done":
-                # if qtree is 1-byte water but tile is likely land, keep it for rebake.
-                if qf.stat().st_size <= 1 and not is_likely_ocean(lat_i, lon_i):
-                    continue
-                existing.add(key)
-        tiles = [t for t in tiles if t not in existing]
-        logger.info(f"[REGION] Skip existing: {before} -> {len(tiles)} ({before - len(tiles)} done)")
-    _run_tile_batch(tiles, workers, max_conn, time.time(), "REGION",
-                    no_data_water=no_data_water, idle_timeout_s=idle_timeout_s,
-                    skip_ocean=skip_ocean)
+    return tiles
+
+
+def _plan_batch(tiles, phase, *, workers, max_conn, skip_existing, offline,
+                dry_run, skip_ocean, no_data_water, idle_timeout_s):
+    total = len(tiles)
+    if offline or skip_existing:
+        ocean = _local_ocean_check()
+        pending = []
+        counts = {'ok': 0, 'water': 0, 'no_data': 0}
+        existing_dir = Path(TILE_DIR).is_dir()
+        failures = {p.stem for p in (Path(TILE_DIR) / ".retry").glob("*.retry")}
+        for lat, lon in tiles:
+            status = _cached_tile(lat, lon)['status'] if existing_dir else 'no_data'
+            counts[status] += 1
+            if (not skip_existing or status == 'no_data' or f"{lon}_{lat}" in failures or
+                    (status == 'water' and not ocean(lat, lon))):
+                pending.append((lat, lon))
+        if offline and not dry_run:
+            logger.info("[OFFLINE] %s total=%d cached=%d water=%d missing/invalid=%d",
+                        phase, total, counts['ok'], counts['water'], counts['no_data'])
+            return counts
+        tiles = pending
+    logger.info("[%s] %s total=%d pending=%d skipped=%d",
+                "DRY-RUN" if dry_run else "BAKE", phase, total, len(tiles), total - len(tiles))
+    if dry_run or not tiles:
+        return {'total': total, 'pending': len(tiles)}
+    if phase == "GLOBAL":
+        _rank_dem_sources_main()
+    return _run_tile_batch(tiles, workers, max_conn, time.time(), phase,
+                           no_data_water=no_data_water, idle_timeout_s=idle_timeout_s,
+                           skip_ocean=skip_ocean)
+
+
+def bake_region(lat_min, lat_max, lon_min, lon_max, offline=False,
+                workers=16, max_conn=120, split=None, skip_existing=True,
+                idle_timeout_s=None, skip_ocean=True, no_data_water=False, dry_run=False):
+    return _plan_batch(_grid_tiles(lat_min, lat_max, lon_min, lon_max, split), "REGION",
+                       workers=workers, max_conn=max_conn, skip_existing=skip_existing,
+                       offline=offline, dry_run=dry_run, skip_ocean=skip_ocean,
+                       no_data_water=no_data_water, idle_timeout_s=idle_timeout_s)
 
 
 def bake_global(offline=False, workers=16, max_conn=120, split=None,
-                skip_ocean=True, skip_existing=True, no_data_water=False, idle_timeout_s=None):
-    _rank_dem_sources_main()
-    tiles = [(la, lo) for la in range(-90, 90) for lo in range(-180, 180)]
-    if split:
-        n, m = split
-        tiles = tiles[m - 1::n]
-    logger.info(f"[GLOBAL] Total: {len(tiles)}")
-    if skip_existing:
-        before = len(tiles)
-        existing = set()
-        td = Path(TILE_DIR)
-        for qf in td.glob("*.qtree"):
-            parts = qf.stem.split('_')
-            if len(parts) != 2: continue
-            try:
-                lon_i, lat_i = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue
-            key = (lat_i, lon_i)
-            pp = td / f"{parts[0]}_{parts[1]}.pop"
-            if not pp.exists():
-                continue
-            # Do not skip suspicious placeholders (water byte on likely land).
-            if qf.stat().st_size <= 1 and not is_likely_ocean(lat_i, lon_i):
-                continue
-            existing.add(key)
-        tiles = [t for t in tiles if t not in existing]
-        logger.info(f"[GLOBAL] Skip existing: {before} -> {len(tiles)} ({before - len(tiles)} done)")
-    _run_tile_batch(tiles, workers, max_conn, time.time(), "GLOBAL", no_data_water,
-                    idle_timeout_s=idle_timeout_s, skip_ocean=skip_ocean)
+                skip_ocean=True, skip_existing=True, no_data_water=False, idle_timeout_s=None,
+                dry_run=False):
+    return _plan_batch(_grid_tiles(-90, 90, -180, 180, split), "GLOBAL",
+                       workers=workers, max_conn=max_conn, skip_existing=skip_existing,
+                       offline=offline, dry_run=dry_run, skip_ocean=skip_ocean,
+                       no_data_water=no_data_water, idle_timeout_s=idle_timeout_s)
 
 
-def retry_errors(workers=16, max_conn=120, idle_timeout_s=None):
+def retry_errors(workers=16, max_conn=120, idle_timeout_s=None, dry_run=False):
+    from .io import _parse_tile_name
     td = Path(TILE_DIR)
-    if not td.exists(): return
+    ocean = _local_ocean_check()
+    coords = {_parse_tile_name(f) for ext in ("*.qtree", "*.pop") for f in td.glob(ext)}
+    failures = {_parse_tile_name(f) for f in (td / ".retry").glob("*.retry")}
     errors = []
-    for qf in td.glob("*.qtree"):
-        if qf.stat().st_size <= 1:
-            parts = qf.stem.split('_')
-            if len(parts) == 2:
-                try:
-                    lon, lat = int(parts[0]), int(parts[1])
-                    if not is_likely_ocean(lat, lon):
-                        errors.append((lat, lon))
-                except ValueError:
-                    pass
-    if not errors:
-        logger.info("[RETRY] No error tiles")
-        return
-    logger.info(f"[RETRY] Retrying {len(errors)} tiles")
-    _run_tile_batch(errors, workers, max_conn, time.time(), "RETRY",
-                    idle_timeout_s=idle_timeout_s)
+    for lat, lon in sorted((coords | failures) - {None}):
+        status = _cached_tile(lat, lon)['status']
+        if (lat, lon) in failures or status == 'no_data' or (status == 'water' and not ocean(lat, lon)):
+            errors.append((lat, lon))
+    logger.info("[RETRY] %s%d tiles", "[DRY-RUN] " if dry_run else "", len(errors))
+    if errors and not dry_run:
+        return _run_tile_batch(errors, workers, max_conn, time.time(), "RETRY",
+                               idle_timeout_s=idle_timeout_s)
 
 
 def _load_lonlat_file(path):
     p = Path(path)
     tiles = []
-    with p.open(encoding="utf-8") as f:
+    with p.open(encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -1085,6 +1114,8 @@ def _load_lonlat_file(path):
                 lon, lat = int(parts[0]), int(parts[1])
             except ValueError:
                 continue
+            if not (-180 <= lon < 180 and -90 <= lat < 90):
+                raise ValueError(f"Tile outside global grid: {lon},{lat}")
             tiles.append((lat, lon))
     return tiles
 
@@ -1092,21 +1123,26 @@ def _load_lonlat_file(path):
 def rebake_from_lonlat_file(path, workers=16, max_conn=120, idle_timeout_s=None,
                             direct=False, start=0, limit=0, sleep_s=0.0,
                             manifest_path=None, skip_ocean=True,
-                            no_data_water=False):
+                            no_data_water=False, dry_run=False, offline=False):
     """Re-bake tiles listed as lon,lat per line (same as geo_inspect validate --failed-list)."""
     p = Path(path)
     if not p.is_file():
-        logger.error(f"[REBAKE-LIST] File not found: {path}")
-        return
+        raise FileNotFoundError(path)
     tiles = _load_lonlat_file(p)
     if start > 0:
         tiles = tiles[int(start):]
     if limit > 0:
         tiles = tiles[:int(limit)]
+    tiles = list(dict.fromkeys(tiles))
     if not tiles:
         logger.info("[REBAKE-LIST] No coordinates in file")
         return
     logger.info(f"[REBAKE-LIST] {len(tiles)} tiles from {path}")
+    if dry_run or offline:
+        return _plan_batch(tiles, "REBAKE-LIST", workers=workers, max_conn=max_conn,
+                           skip_existing=False, offline=offline, dry_run=dry_run,
+                           skip_ocean=skip_ocean, no_data_water=no_data_water,
+                           idle_timeout_s=idle_timeout_s)
     if direct:
         return direct_rebake_tiles(
             tiles,
@@ -1262,6 +1298,7 @@ def _scan_problem_tiles(pop_threshold=10.0, grid_size=3, min_hits=2):
     step = 1.0 / (g + 1)
     pts = [((r + 1) * step, (c + 1) * step) for r in range(g) for c in range(g)]
     problems = []
+    ocean = _local_ocean_check()
     for qf in sorted(td.glob("*.qtree")):
         parts = qf.stem.split('_')
         if len(parts) != 2: continue
@@ -1287,7 +1324,7 @@ def _scan_problem_tiles(pop_threshold=10.0, grid_size=3, min_hits=2):
                         hits += 1
             if hits >= max(1, int(min_hits)):
                 problems.append((lat, lon))
-            elif valid > 0 and water_hits >= valid and not is_likely_ocean(lat, lon):
+            elif valid > 0 and water_hits >= valid and not ocean(lat, lon):
                 problems.append((lat, lon))
         except Exception:
             continue
@@ -1310,8 +1347,8 @@ def write_problem_tile_list(output_path, pop_threshold=10.0, grid_size=3,
 
 def fix_population_zone_batch(pop_threshold=10.0, workers=8, max_conn=60,
                               max_rounds=2, sample_grid=3, min_hits=2,
-                              max_tiles_per_round=500, idle_timeout_s=None):
-    total = 0
+                              max_tiles_per_round=500, idle_timeout_s=None, dry_run=False):
+    total = failures = 0
     done = set()
     for rd in range(1, max(1, int(max_rounds)) + 1):
         tiles = [t for t in _scan_problem_tiles(pop_threshold, sample_grid, min_hits)
@@ -1322,19 +1359,25 @@ def fix_population_zone_batch(pop_threshold=10.0, workers=8, max_conn=60,
         if max_tiles_per_round and len(tiles) > max_tiles_per_round:
             tiles = tiles[:max_tiles_per_round]
         logger.info(f"[FIX-POP] Round {rd}: {len(tiles)} problem tiles")
-        _run_tile_batch(tiles, workers, max_conn, time.time(), f"FIX-R{rd}",
-                        idle_timeout_s=idle_timeout_s)
+        if dry_run:
+            logger.info("[DRY-RUN] %d tiles in first round", len(tiles))
+            return tiles
+        stats = _run_tile_batch(tiles, workers, max_conn, time.time(), f"FIX-R{rd}",
+                                idle_timeout_s=idle_timeout_s)
+        failures += stats['error']
         total += len(tiles)
         done.update(tiles)
-    logger.info(f"[FIX-POP] Done. Total re-baked: {total}")
+    logger.info(f"[FIX-POP] Done. Total attempted: {total}")
+    return {"error": failures}
 
 
 def fix_coastal_batch(cities_json_path="data/global_cities.json", pop_threshold=10.0,
-                      workers=8, max_conn=60, idle_timeout_s=None):
+                      workers=8, max_conn=60, idle_timeout_s=None, dry_run=False):
     import json
+    if cities_json_path == "data/global_cities.json" and not Path(cities_json_path).exists():
+        cities_json_path = DATA_DIR / "global_cities.json"
     if not os.path.exists(cities_json_path):
-        logger.error(f"[FIX] Cities file not found: {cities_json_path}")
-        return
+        raise FileNotFoundError(cities_json_path)
     with open(cities_json_path, encoding='utf-8') as f:
         cities = json.load(f)
     problems = {}
@@ -1344,16 +1387,18 @@ def fix_coastal_batch(cities_json_path="data/global_cities.json", pop_threshold=
         lai, loi = int(np.floor(la)), int(np.floor(lo))
         tp = os.path.join(TILE_DIR, f"{loi}_{lai}.qtree")
         pp = os.path.join(TILE_DIR, f"{loi}_{lai}.pop")
-        if not os.path.exists(tp) or os.path.getsize(tp) <= 1: continue
+        if not os.path.exists(tp): continue
         if not os.path.exists(pp): continue
         try:
             with open(tp, 'rb') as f: raw = f.read()
             td, tcodec = unwrap_terrain_tile(raw)
-            n = (navigate_qtr6 if tcodec == 'qtr6' else navigate_qtr5)(td, 0.5, 0.5)
+            frac = (la - lai, lo - loi)
+            nav = navigate_qtr6 if tcodec == 'qtr6' else navigate_qtr5
+            n = {'zone': ZONE_WATER} if td == WATER_BYTE else nav(td, *frac)
             if not n or n.get('zone') != ZONE_WATER: continue
             with open(pp, 'rb') as f: raw = f.read()
             pd = raw[16:] if raw[:4] in (b'QTR5', b'QTR6') else raw
-            pn = navigate_qtr5_pop(pd, 0.5, 0.5)
+            pn = navigate_qtr5_pop(pd, *frac)
             if pn and pn.get('pop_density', 0) > pop_threshold:
                 problems.setdefault((lai, loi), []).append(city.get('n', '?'))
         except Exception:
@@ -1362,7 +1407,10 @@ def fix_coastal_batch(cities_json_path="data/global_cities.json", pop_threshold=
         logger.info("[FIX] No coastal city problems found")
         return
     logger.info(f"[FIX] Found {len(problems)} problem tiles")
-    _run_tile_batch(list(problems.keys()), workers, max_conn, time.time(), "FIX",
+    if dry_run:
+        logger.info("[DRY-RUN] %d coastal tiles", len(problems))
+        return list(problems)
+    return _run_tile_batch(list(problems.keys()), workers, max_conn, time.time(), "FIX",
                     idle_timeout_s=idle_timeout_s)
 
 
@@ -1374,7 +1422,7 @@ def _download_open_elevation(lat, lon, max_conn=200):
     async def _fetch(lat, lon, max_conn):
         import aiohttp
         res = 0.01
-        lats = np.arange(lat, lat + 1 + res / 2, res)
+        lats = np.arange(lat, lat + 1 + res / 2, res)[::-1]  # north first
         lons = np.arange(lon, lon + 1 + res / 2, res)
         elev = np.zeros((len(lats), len(lons)), dtype=np.int16)
         locs = [{"latitude": float(la), "longitude": float(lo)} for la in lats for lo in lons]

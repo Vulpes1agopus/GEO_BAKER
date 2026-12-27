@@ -8,6 +8,14 @@ Build game maps from real-world elevation, land cover and population density. Ex
 
 **Python 3.9+** · **CLI and Python API** · **Lossless by default** · [MIT](LICENSE)
 
+[![Rotating relief of the Swiss Alps](docs/media/alps.gif)](docs/media/alps.png)
+
+**Swiss Alps** · Shaded relief rendered separately from the exported elevation grid, with about 2.8× vertical exaggeration. Click for a [still image](docs/media/alps.png).
+
+![Shanghai land cover, built-up mask and permanent water mask](docs/media/shanghai.png)
+
+**Shanghai** · One 1024 × 1024 build, three aligned textures. Orange marks built-up land in the middle panel. Blue marks permanent water on the right. [Build commands and data credits](docs/gallery.md)
+
 ## Try it offline
 
 From the repository root, in a Python virtual environment:

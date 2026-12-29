@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0a3
+
+- Added locked offline recipes, read-only preflight and verified regional releases with directory-wide size budgets.
+- Added conservative population allocation, a support raster and a population balance report.
+- Added rectangular UTM maps and GBK2, while retaining GBK1 reads and writes for geographic grids.
+- Added geodesic route profiles, fractional polygon statistics and dissolved region totals.
+- Added optional population redistribution for game textures, more source choices and resumable HTTP range reads.
+
 ## 2.0.0a2
 
 - Added experimental GBK1 compression, bounded elevation error, file budgets and block reads.

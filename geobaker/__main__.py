@@ -15,6 +15,7 @@ from .assets import build
 from .compiler import compile_map
 from .grid import Grid
 from .pack import MapReader, pack, write_pack
+from .sources import DEM_SOURCES, LOCAL_POP, POP_SERVICES
 from .verify import verify
 
 
@@ -70,6 +71,48 @@ def parser():
     )
     cli.add_argument("--version", action="version", version=__version__)
     sub = cli.add_subparsers(dest="command", required=True)
+    report = sub.add_parser(
+        "stats", help="Summarize a map or individual WGS84 polygons offline"
+    )
+    report.add_argument("map", type=Path)
+    report.add_argument("--regions", type=Path, help="GeoJSON polygon boundaries")
+    report.add_argument(
+        "--places",
+        action="store_true",
+        help="Include legacy gazetteer points, not a city census",
+    )
+    report.add_argument(
+        "-o", "--output", type=Path, help="Write a new JSON file instead of stdout"
+    )
+    report.add_argument(
+        "--facilities", type=Path, help="Local CSV with lon, lat and optional category"
+    )
+    report.add_argument(
+        "--area-weighted", action="store_true", help="Count fractional pixel overlaps"
+    )
+    report.add_argument(
+        "--union",
+        action="store_true",
+        help="Also summarize the dissolved set of regions",
+    )
+    route = sub.add_parser(
+        "profile", help="Sample a WGS84 GeoJSON line over a local map"
+    )
+    route.add_argument("map", type=Path)
+    route.add_argument("line", type=Path)
+    route.add_argument("--step-m", type=float, required=True)
+    route.add_argument(
+        "-o", "--output", type=Path, help="Write a new JSON file instead of stdout"
+    )
+    for name, help_text in (
+        ("lock", "Pin the local files in a regional build recipe"),
+        ("plan", "Validate a locked recipe without networking or writing files"),
+        ("build-recipe", "Build and verify a local release from a locked recipe"),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("recipe", type=Path)
+        if name != "plan":
+            command.add_argument("-o", "--output", type=Path, required=True)
     check = sub.add_parser(
         "verify", help="Verify a map directory or .gbk without accessing the network"
     )
@@ -100,22 +143,57 @@ def parser():
         p.add_argument(
             "--resolution",
             type=int,
-            default=1024,
+            default=1024 if cmd == "demo" else None,
             help="square side in pixels (2–4096)",
         )
         p.add_argument("--preset", choices=["city-builder"], default="city-builder")
         if cmd == "build":
+            loc = p.add_mutually_exclusive_group(required=True)
+            loc.add_argument("--center", nargs=2, type=float, metavar=("LON", "LAT"))
             p.add_argument(
+                "--size-km", nargs=2, type=float, metavar=("WIDTH", "HEIGHT")
+            )
+            p.add_argument("--meters-per-pixel", type=float)
+            loc.add_argument(
                 "--bbox",
                 nargs=4,
                 type=float,
-                required=True,
                 metavar=("WEST", "SOUTH", "EAST", "NORTH"),
+            )
+            p.add_argument(
+                "--dem-source",
+                choices=DEM_SOURCES,
+                help="Online elevation (default glo30)",
+            )
+            p.add_argument(
+                "--cover-year",
+                type=int,
+                choices=(2020, 2021),
+                help="WorldCover edition (default 2021)",
+            )
+            p.add_argument(
+                "--population-source",
+                choices=(*POP_SERVICES, *LOCAL_POP),
+                help="WorldPop service (default worldpop-1km) or local product requiring --population",
+            )
+            p.add_argument(
+                "--population-year",
+                type=int,
+                help="WorldPop year 2000-2020 (default 2020)",
+            )
+            p.add_argument(
+                "--redistribute-pixels",
+                type=int,
+                default=0,
+                metavar="R",
+                help="Split water population among valid land cells within a square radius R (asset builds only)",
             )
             p.add_argument("--dem", type=Path, help="surface elevation in metres")
             p.add_argument("--landcover", type=Path, help="ESA WorldCover codes")
             p.add_argument(
-                "--population", type=Path, help="density in people per km², not counts"
+                "--population",
+                type=Path,
+                help="local GeoTIFF, people/km² unless a local product is selected",
             )
             p.add_argument(
                 "--reference",
@@ -133,11 +211,57 @@ def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
     try:
+        if args.command in ("stats", "profile"):
+            if args.command == "stats":
+                from .stats import stats
+
+                result = stats(
+                    args.map,
+                    args.regions,
+                    args.places,
+                    args.facilities,
+                    area_weighted=args.area_weighted,
+                    union=args.union,
+                )
+            else:
+                from .profile import profile
+
+                result = profile(args.map, args.line, args.step_m)
+            payload = json.dumps(
+                result, ensure_ascii=args.output is None, allow_nan=False, indent=2
+            )
+            if args.output:
+                with args.output.open("x", encoding="utf8") as f:
+                    print(payload, file=f)
+            else:
+                print(payload)
+            return 0
+        if args.command in ("lock", "plan", "build-recipe"):
+            from .recipe import build_recipe, lock_recipe, plan_recipe
+
+            if args.command == "lock":
+                lock_recipe(args.recipe, args.output)
+                print(f"Locked recipe: {args.output}")
+            elif args.command == "plan":
+                print(json.dumps(plan_recipe(args.recipe), indent=2, allow_nan=False))
+            else:
+                manifest = build_recipe(args.recipe, args.output)
+                print(
+                    f"Regional release verified: {args.output} ({manifest['bytes']} bytes)"
+                )
+            return 0
         if args.command == "verify":
             if args.folder.is_file():
                 with MapReader(args.folder) as reader:
                     reader.read()
-                print("GBK1 directory, checksums and layer values verified.")
+                print(
+                    f"{reader.version} directory, checksums and layer values verified."
+                )
+            elif (args.folder / "manifest.json").is_file():
+                from .recipe import verify_release
+
+                verify_release(args.folder)
+                print("Regional release, package and game textures verified.")
             else:
                 verify(args.folder)
                 print("Checksums and game textures verified.")
@@ -189,6 +313,11 @@ def main(argv=None):
         requests.RequestException,
     ) as e:
         cli.exit(1, f"geobaker: {e}\n")
+    if getattr(args, "redistribute_pixels", 0):
+        totals = report["aligned_population_estimate"]
+        print(
+            f"Estimated population moved from water: {totals['redistributed_from_water']:.2f}, unallocated: {totals['unallocated_water']:.2f}"
+        )
     print(f"Map: {(output / 'index.html').resolve()}")
     print(
         f"Common coverage: {report['common_valid_pixels'] / report['pixels']:.1%}. "

@@ -1,4 +1,4 @@
-"""Experimental GBK1 single-file map. Fixed-size directory, independent Zstd frames."""
+"""Experimental GBK1/GBK2 single-file map. Fixed-size directory, independent Zstd frames."""
 
 import heapq
 import json
@@ -14,9 +14,10 @@ from zlib import crc32
 import numpy as np
 import rasterio
 import zstandard as zstd
+from rasterio.warp import transform
 
 from .block_codec import BLOCK, MAX_RAW, MODES, best_block, decode
-from .grid import LAYERS, Grid, validate
+from .grid import LAYERS, Grid, MetricGrid, reference_grid, validate
 from .sources import read_reference, save_reference
 
 # Directory order is block row, block column, then layer. Prefix sums give offsets.
@@ -28,11 +29,11 @@ MAX_META = 1024 * 1024
 
 
 def _blocks(grid):
-    for row in range(0, grid.size, BLOCK):
-        for col in range(0, grid.size, BLOCK):
+    for row in range(0, grid.height, BLOCK):
+        for col in range(0, grid.width, BLOCK):
             yield (
-                slice(row, min(row + BLOCK, grid.size)),
-                slice(col, min(col + BLOCK, grid.size)),
+                slice(row, min(row + BLOCK, grid.height)),
+                slice(col, min(col + BLOCK, grid.width)),
             )
 
 
@@ -158,6 +159,8 @@ def write_pack(
     level=6,
     target_ratio=None,
 ):
+    projected = isinstance(grid, MetricGrid)
+    magic = b"GBK2" if projected else b"GBK1"
     if target_ratio is not None:
         if (
             target_bytes is not None
@@ -165,7 +168,7 @@ def write_pack(
             or target_ratio < 1
         ):
             raise ValueError("Use either target_bytes or a finite target_ratio >= 1")
-        target_bytes = int(grid.size**2 * 12 / target_ratio)
+        target_bytes = int(grid.width * grid.height * 12 / target_ratio)
     if not math.isfinite(max_error) or not 0 <= max_error <= 1e6:
         raise ValueError(
             "Height error must be finite and between 0 and 1,000,000 metres"
@@ -181,8 +184,18 @@ def write_pack(
     validate(layers, grid)
     meta = json.dumps(
         {
-            "size": grid.size,
-            "bbox": grid.bounds,
+            **(
+                {
+                    "width": grid.width,
+                    "height": grid.height,
+                    "west": grid.west,
+                    "north": grid.north,
+                    "pixel": grid.pixel,
+                    "crs": grid.crs,
+                }
+                if projected
+                else {"size": grid.size, "bbox": grid.bounds}
+            ),
             "sources": sources,
             "max_error_m": int(max_error)
             if float(max_error).is_integer()
@@ -223,7 +236,7 @@ def write_pack(
                     raise ValueError("Package length disagrees with allocation")
                 dst.seek(0)
                 dst.write(
-                    HEADER.pack(b"GBK1", len(meta), len(chosen), crc32(meta + entries))
+                    HEADER.pack(magic, len(meta), len(chosen), crc32(meta + entries))
                 )
                 dst.write(meta)
                 dst.write(entries)
@@ -247,7 +260,7 @@ def pack(reference, output, **options):
     if not ref.is_file():
         raise ValueError("Expected a local reference.tif or map directory")
     with rasterio.open(ref, driver="GTiff") as ds:
-        grid = Grid(tuple(ds.bounds), ds.width)
+        grid = reference_grid(ds)
     layers, sources = read_reference(ref, grid)
     return write_pack(grid, layers, sources, output, **options)
 
@@ -272,15 +285,30 @@ class MapReader:
         if len(raw) != HEADER.size:
             raise ValueError("Truncated GBK header")
         magic, n, count, checksum = HEADER.unpack(raw)
-        if magic != b"GBK1" or n > MAX_META or count > 3 * math.ceil(4096 / BLOCK) ** 2:
-            raise ValueError("Invalid GBK1 header")
+        if (
+            magic not in (b"GBK1", b"GBK2")
+            or n > MAX_META
+            or count > 3 * math.ceil(4096 / BLOCK) ** 2
+        ):
+            raise ValueError("Invalid GBK header")
         meta = self._file.read(n)
         table = self._file.read(count * ENTRY.size)
         if len(table) != count * ENTRY.size or crc32(meta + table) != checksum:
             raise ValueError("Corrupt map directory")
         try:
             info = json.loads(meta)
-            self.grid = Grid(tuple(info["bbox"]), info["size"])
+            self.version = magic.decode("ascii")
+            if magic == b"GBK1":
+                self.grid = Grid(tuple(info["bbox"]), info["size"])
+            else:
+                self.grid = MetricGrid(
+                    info["crs"],
+                    info["west"],
+                    info["north"],
+                    info["pixel"],
+                    info["width"],
+                    info["height"],
+                )
             self.sources = info["sources"]
             if not isinstance(self.sources, list):
                 raise TypeError("Invalid source list")
@@ -289,8 +317,8 @@ class MapReader:
                 raise ValueError("Invalid error bound")
         except (TypeError, KeyError, OverflowError) as exc:
             raise ValueError("Bad map metadata") from exc
-        self._side = math.ceil(self.grid.size / BLOCK)
-        if count != 3 * self._side**2:
+        self._columns = math.ceil(self.grid.width / BLOCK)
+        if count != 3 * self._columns * math.ceil(self.grid.height / BLOCK):
             raise ValueError("Incorrect block count")
         offset = self._file.tell()
         self._entries = []
@@ -319,7 +347,7 @@ class MapReader:
         self.close()
 
     def _read(self, row, col, band):
-        index = (row * self._side + col) * 3 + band
+        index = (row * self._columns + col) * 3 + band
         if index in self._cache:
             self._cache.move_to_end(index)
             return self._cache[index]
@@ -329,7 +357,10 @@ class MapReader:
         if len(payload) != length or crc32(payload) != checksum:
             raise ValueError(f"Corrupt block {index}")
         cover = self._read(row, col, 1) if mode == "J" else None
-        shape = tuple(min(BLOCK, self.grid.size - k * BLOCK) for k in (row, col))
+        shape = (
+            min(BLOCK, self.grid.height - row * BLOCK),
+            min(BLOCK, self.grid.width - col * BLOCK),
+        )
         array = decode(payload, shape, mode, step, cover)
         if self._limit:
             self._cache[index] = array
@@ -338,12 +369,31 @@ class MapReader:
         return array
 
     def sample(self, lon, lat, layers=LAYERS):
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            raise ValueError("Point outside map")
         w, s, e, n = self.grid.bounds
-        if not w <= lon < e or not s < lat <= n:
+        if not w <= lon <= e or not s <= lat <= n:
+            raise ValueError("Point outside map")
+        if isinstance(self.grid, MetricGrid):
+            w, s, e, n = self.grid.extent
+            xs, ys = transform("EPSG:4326", self.grid.crs, [lon], [lat])
+            lon, lat = xs[0], ys[0]
+            # Snap sub-micrometre projection roundoff at exact pixel boundaries.
+            u, v = (lon - w) / self.grid.pixel, (n - lat) / self.grid.pixel
+            if abs(u - round(u)) < 1e-8:
+                u = round(u)
+            if abs(v - round(v)) < 1e-8:
+                v = round(v)
+        else:
+            if lon == e or lat == s:
+                raise ValueError("Point outside map (west and north edges included)")
+            u, v = (
+                min(self.grid.width - 1, int((lon - w) * self.grid.width / (e - w))),
+                min(self.grid.height - 1, int((n - lat) * self.grid.height / (n - s))),
+            )
+        if not (0 <= u < self.grid.width and 0 <= v < self.grid.height):
             raise ValueError("Point outside map (west and north edges included)")
-        size = self.grid.size
-        y = min(size - 1, int((n - lat) * size / (n - s)))
-        x = min(size - 1, int((lon - w) * size / (e - w)))
+        x, y = int(u), int(v)
         values = {}
         for key in layers:
             block = self._read(y // BLOCK, x // BLOCK, LAYERS.index(key))
@@ -353,8 +403,8 @@ class MapReader:
 
     def window(self, row, col, height, width, layers=LAYERS):
         if not (
-            0 <= row < row + height <= self.grid.size
-            and 0 <= col < col + width <= self.grid.size
+            0 <= row < row + height <= self.grid.height
+            and 0 <= col < col + width <= self.grid.width
         ):
             raise ValueError("Requested window outside map")
         indices = [LAYERS.index(k) for k in layers]
@@ -372,7 +422,7 @@ class MapReader:
         return result
 
     def read(self):
-        data = self.window(0, 0, self.grid.size, self.grid.size)
+        data = self.window(0, 0, self.grid.height, self.grid.width)
         validate(data, self.grid)
         return data
 
@@ -381,7 +431,10 @@ class MapReader:
         sources = list(self.sources)
         if self.error:
             sources.append(
-                {"operation": "GBK1 decode", "max_height_error_m": self.error}
+                {
+                    "operation": self.version + " decode",
+                    "max_height_error_m": self.error,
+                }
             )
         return sources
 

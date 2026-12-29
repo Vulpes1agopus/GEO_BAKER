@@ -10,3 +10,4 @@ Pillow
 matplotlib
 tifffile
 shapely
+geographiclib>=1.52,<3

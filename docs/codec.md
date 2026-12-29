@@ -1,6 +1,19 @@
-# GBK1 地图压缩实验
+# GBK1 / GBK2 地图压缩实验
 
 版本为 GeoBaker 2.0.0a2。目标是让编译、离线分发和分块读可以独立使用。GBK1 是可替换的实验格式，暂不承诺长期兼容。重要数据请保留原始输入和无损参考层。
+
+## 米制地图
+
+UTM 地图自动写入 GBK2。文件头首四字节为 GBK2，目录与块编码继承 GBK1。元数据用 width、height、crs、west、north、pixel 替换 size 和 bbox。west、north 是左上外角的 UTM 东坐标和北坐标，pixel 是米制像元边长。每行有 ceil(width / 128) 个块，末行和末列可独立缩短。采样输入仍为 WGS84 经度和纬度，投影后按西、北闭合，东、南开放判断范围。
+
+~~~sh
+geobaker build --center 121.47 31.23 --size-km 12 8 --meters-per-pixel 20 --format pack -o city.gbk
+geobaker verify city.gbk
+geobaker sample city.gbk 121.47 31.23
+geobaker build --center 121.47 31.23 --size-km 12 8 --meters-per-pixel 20 --reference city.gbk --offline -o CityTextures
+~~~
+
+下文的基准数据针对 GBK1，经纬度网格的二进制布局保持不变。
 
 ## 操作
 

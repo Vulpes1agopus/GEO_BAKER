@@ -9,7 +9,7 @@ from PIL import Image
 
 
 def write_viewer(folder, metadata, quality):
-    n = min(metadata["width"], 512)
+    n = min(max(metadata["width"], metadata["height"]), 512)
     layers = {}
     for key in metadata["textures"]:
         with Image.open(folder / (key + ".png")) as image:
@@ -20,6 +20,9 @@ def write_viewer(folder, metadata, quality):
     payload = {
         "n": n,
         "width": metadata["width"],
+        "height": metadata["height"],
+        "crs": metadata["crs"],
+        "extent": metadata["grid_extent"],
         "box": metadata["bbox_wsen"],
         "enc": metadata["textures"],
         "spacing": metadata["pixel_m_at_center"],

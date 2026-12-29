@@ -12,7 +12,7 @@ from PIL import Image
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
 
-from geobaker import sources
+from geobaker import compile_map, sources
 from geobaker.__main__ import demo, main
 from geobaker.assets import build, slopes
 from geobaker.grid import Grid, validate
@@ -179,6 +179,113 @@ class CompilerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sources.read_reference(self.out / "reference.tif", self.grid)
 
+    def test_source_selection_cache_and_offline_isolation(self):
+        root = self.root / "cache"
+        opts = {
+            "dem_source": "gedtm30",
+            "cover_year": 2020,
+            "population_source": "worldpop-100m",
+            "population_year": 2015,
+        }
+
+        def fake(url, bounds, shape, year):
+            self.assertIn("100m", url)
+            self.assertEqual(year, 2015)
+            return np.ones(shape, dtype="float32") * 50, url
+
+        with (
+            patch.object(sources, "remote_block", side_effect=self.bands[:2]) as remote,
+            patch.object(sources, "_population_tile", side_effect=fake),
+        ):
+            layers, meta = sources.cached(self.grid, root, **opts)
+        self.assertEqual(remote.call_args_list[0].args[0], sources.GEDTM)
+        self.assertIn("2020_v100", remote.call_args_list[1].args[0])
+        self.assertEqual(meta[2]["year"], 2015)
+        np.testing.assert_allclose(layers[2], 50)
+        with patch.object(sources, "download", side_effect=AssertionError):
+            np.testing.assert_equal(
+                layers, sources.cached(self.grid, root, True, **opts)[0]
+            )
+            for key in opts:
+                other = opts.copy()
+                other.pop(key)
+                with self.assertRaisesRegex(ValueError, "Offline"):
+                    sources.cached(self.grid, root, True, **other)
+
+    def test_mosaic_before_population_averaging(self):
+        def fake(url, bounds, shape, year):
+            return np.full(shape, 10 if bounds[0] == 0 else 20, dtype="float32"), url
+
+        with patch.object(sources, "_population_tile", side_effect=fake) as call:
+            result, _ = sources.population(
+                Grid((0, 0, 2, 0.01), 2), "worldpop-100m", 2020
+            )
+        self.assertEqual(call.call_count, 2)
+        np.testing.assert_allclose(result[:, 0], 10)
+        np.testing.assert_allclose(result[:, 1], 10 + 352 / 120, rtol=1e-5)
+
+    def test_aspect_local_and_hybrid(self):
+        path = self.write("aspect.tif", self.bands[2])
+        a = self.write("dem.tif", self.bands[0])
+        b = self.write("cover.tif", self.bands[1])
+        with patch.object(sources, "population", side_effect=AssertionError):
+            compile_map(
+                bbox=self.grid.bounds,
+                resolution=4,
+                output=self.out,
+                dem=a,
+                landcover=b,
+                population=path,
+                population_source="aspect",
+                offline=True,
+            )
+            data, meta = sources.read_reference(self.out / "reference.tif", self.grid)
+            np.testing.assert_allclose(data[2], self.bands[2] * 100)
+            self.assertEqual(meta[2]["input_unit"], "people/ha")
+            opts = {"population_source": "aspect", "population_file": path}
+            with patch.object(sources, "remote_block", side_effect=self.bands[:2]):
+                mixed, _ = sources.cached(self.grid, self.root, **opts)
+            np.testing.assert_equal(data, mixed)
+            self.write("aspect.tif", self.bands[2] + 1)
+            with self.assertRaisesRegex(ValueError, "Offline"):
+                sources.cached(self.grid, self.root, True, **opts)
+
+    def test_ghsl_requires_mollweide_count_grid(self):
+        grid = Grid((0, 0, 0.002, 0.002), 4)
+        path = self.write("wrong.tif", self.bands[2])
+        with self.assertRaisesRegex(ValueError, "Mollweide"):
+            sources.local_population(grid, path, "ghs-pop-100m")
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            crs="ESRI:54009",
+            count=1,
+            width=4,
+            height=4,
+            dtype="float32",
+            transform=from_bounds(0, 0, 400, 400, 4, 4),
+        ) as ds:
+            ds.write(np.full((4, 4), 3, dtype="float32"), 1)
+        data, _ = sources.local_population(grid, path, "ghs-pop-100m")
+        np.testing.assert_allclose(data, 300)
+
+    def test_invalid_selection_before_network(self):
+        with patch.object(sources, "download", side_effect=AssertionError):
+            for opts in [
+                {"population_year": 2022},
+                {"population_source": "aspect"},
+                {"reference": "x", "cover_year": 2020},
+                {"population": "x", "population_source": "worldpop-100m"},
+                {
+                    "population_source": "aspect",
+                    "population": "x",
+                    "population_year": 2010,
+                },
+            ]:
+                with self.assertRaises(ValueError):
+                    compile_map(bbox=self.grid.bounds, output=self.out, **opts)
+
     def test_cache_hit_offline_miss_and_corruption(self):
         cache = self.root / "cache"
         with patch(
@@ -266,22 +373,44 @@ class CompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees with reference"):
             verify(self.out)
 
-    def test_remote_short_read_reopens_once(self):
+    def test_verify_rejects_changed_slope_value_with_updated_hash(self):
+        from geobaker.verify import verify
+
+        bands = np.empty((3, 4, 4), dtype="float32")
+        bands[0] = np.arange(4) * 1000
+        bands[1] = 50
+        bands[2] = 100
+        build(self.grid, bands, [], self.out)
+        path = self.out / "slope.png"
+        with Image.open(path) as img:
+            values = np.array(img, dtype="uint16")
+        self.assertGreater(values[1, 1], 0)
+        values[1, 1] = 0
+        Image.fromarray(values).save(path)
+        manifest = self.out / "sha256.json"
+        checksums = json.loads(manifest.read_text(encoding="utf8"))
+        checksums[path.name] = sources.digest(path)
+        manifest.write_text(json.dumps(checksums), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "reference: slope"):
+            verify(self.out)
+
+    def test_failed_native_read_uses_segmented_transfer(self):
         raw = np.zeros((4, 4), dtype="float32")
+        url = "https://example.invalid/dem.tif"
         error = rasterio.errors.RasterioIOError("short read")
         with (
-            patch("geobaker.sources.rasterio.open") as opened,
-            patch("geobaker.sources.read_cog", side_effect=[error, raw]),
+            patch("geobaker.sources.rasterio.open"),
+            patch("geobaker.sources.read_cog", side_effect=error),
+            patch("geobaker.sources._read_segmented", return_value=raw) as segmented,
         ):
-            self.assertIs(
-                sources.remote_block("https://example.invalid/dem.tif", self.grid, 0),
-                raw,
-            )
-            self.assertEqual(opened.call_count, 2)
-        with patch("geobaker.sources.rasterio.open", side_effect=error) as opened:
-            with self.assertRaisesRegex(OSError, "No incomplete tile"):
-                sources.remote_block("https://example.invalid/dem.tif", self.grid, 0)
-            self.assertEqual(opened.call_count, 2)
+            self.assertIs(sources.remote_block(url, self.grid, 0), raw)
+            segmented.assert_called_once_with(url, self.grid, 0)
+        with (
+            patch("geobaker.sources.rasterio.open", side_effect=error),
+            patch("geobaker.sources._read_segmented", side_effect=OSError("bad range")),
+            self.assertRaisesRegex(OSError, "No incomplete tile"),
+        ):
+            sources.remote_block(url, self.grid, 0)
 
     def test_constant_dem_and_zero_population(self):
         self.bands[0] = -28

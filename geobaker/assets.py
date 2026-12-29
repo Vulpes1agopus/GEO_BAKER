@@ -8,7 +8,8 @@ import numpy as np
 from PIL import Image
 
 from . import __version__
-from .grid import CODES, LAYERS, validate
+from .grid import CODES, LAYERS, slopes, validate
+from .population import POPULATION_SUPPORT, game_density, write_support
 from .sources import RESAMPLING, digest, save_reference
 from .verify import check_textures
 from .viewer import write_viewer
@@ -49,17 +50,6 @@ def encode(values, low, high):
     return result
 
 
-def slopes(dem, land, dx, dy):
-    # A slope is only defined where the full central difference stencil is on land.
-    z = np.where(land, dem, np.nan)
-    gx = (z[1:-1, 2:] - z[1:-1, :-2]) / (2 * dx[1:-1])
-    gy = (z[2:, 1:-1] - z[:-2, 1:-1]) / (2 * dy)
-    result = np.full(z.shape, np.nan, dtype="float32")
-    result[1:-1, 1:-1] = np.degrees(np.arctan(np.hypot(gx, gy)))
-    result[~np.isfinite(z)] = np.nan
-    return result
-
-
 def preview(cover, dem, dx, dy):
     palette = np.zeros((256, 3), dtype="uint8")
     for code, color in COLORS.items():
@@ -74,13 +64,13 @@ def preview(cover, dem, dx, dy):
     return (palette[cover] * light[:, :, None]).clip(0, 255).astype("uint8")
 
 
-def derive(grid, layers, folder):
+def derive(grid, layers, folder, redistribute_pixels=0):
     dem, classes, density = layers
     dx, dy, area = grid.spacing()
     cover = np.nan_to_num(classes).astype("uint8")
     water = cover == 80
     land = (cover != 0) & ~water
-    pop = np.where(land & np.isfinite(density), density, 0)
+    pop, moved = game_density(grid, classes, density, redistribute_pixels)
     slope = slopes(dem, land, dx, dy)
     bits = (
         np.isfinite(dem).astype("uint8")
@@ -97,7 +87,18 @@ def derive(grid, layers, folder):
     save("heightmap", encode(dem, low, high))
     save("landcover", cover)
     save("water", water.astype("uint8") * 255)
-    save("population", encode(np.log1p(pop, dtype="float64"), 0, limit))
+    encoded = encode(np.log1p(pop, dtype="float64"), 0, limit)
+    save("population", encoded)
+    decoded_total = sum(
+        float(
+            np.sum(
+                np.expm1(encoded[i : i + 256].astype("float64") * (limit / 65535))
+                * area[i : i + 256]
+            )
+        )
+        for i in range(0, len(pop), 256)
+    )
+    del encoded
     save("urban", (cover == 50).astype("uint8") * 255)
     save("slope", encode(slope, 0, 90))
     save("validity", bits)
@@ -117,7 +118,10 @@ def derive(grid, layers, folder):
             "log_max": limit,
             "decode": "expm1(log_max * pixel / 65535)",
             "valid_bits": 6,
-            "policy": "mask water and unknown cover, no redistribution",
+            "policy": "equal people per valid land cell in square window"
+            if redistribute_pixels
+            else "mask water and unknown cover, no redistribution",
+            "redistribute_pixels": redistribute_pixels,
         },
         "slope": {
             "dtype": "uint16",
@@ -162,18 +166,32 @@ def derive(grid, layers, folder):
         ),
         "positive_density_on_water_after": int(np.count_nonzero(water & (pop > 0))),
         "aligned_population_estimate": {
-            "method": "density times spherical cell area, valid cells only, before PNG quantization",
+            "method": "density times grid cell area, valid cells only, before PNG quantization",
             "known": known_total(True),
             "on_water": known_total(water),
             "unknown_cover": known_total(cover == 0),
-            "game_land": known_total(land),
+            "game_land": float(np.sum(pop * area))
+            if (land & np.isfinite(density)).any()
+            else None,
+            "redistributed_from_water": moved,
+            "unallocated_water": max(0.0, (known_total(water) or 0.0) - moved),
         },
+        "decoded_population_png_estimate": decoded_total,
         "max_height_quantization_error_m": (high - low) / 131070,
     }
     return encodings, quality
 
 
-def build(grid, layers, sources, output):
+def build(
+    grid,
+    layers,
+    sources,
+    output,
+    redistribute_pixels=0,
+    *,
+    population_support=None,
+    population_balance=None,
+):
     validate(layers, grid)
     if output.exists():
         raise FileExistsError(f"Choose a new output directory: {output}")
@@ -182,27 +200,34 @@ def build(grid, layers, sources, output):
         folder = Path(temp) / "map"
         folder.mkdir()
         save_reference(folder / "reference.tif", grid, layers, sources)
-        encodings, quality = derive(grid, layers, folder)
+        encodings, quality = derive(grid, layers, folder, redistribute_pixels)
+        if population_support is not None:
+            write_support(folder / POPULATION_SUPPORT, grid, population_support)
+            quality["population_balance"] = population_balance
         write_json(folder / "quality.json", quality)
         dx, dy, _ = grid.spacing()
         metadata = {
             "version": __version__,
             "preset": "city-builder",
-            "crs": "EPSG:4326",
+            "crs": grid.crs,
+            "grid_extent": grid.extent,
             "bbox_wsen": grid.bounds,
-            "width": grid.size,
-            "height": grid.size,
+            "width": grid.width,
+            "height": grid.height,
             "transform": list(grid.transform)[:6],
             "origin": "northwest corner, pixel centers at +0.5",
-            "pixel_m_at_center": [float(dx[grid.size // 2, 0]), dy],
+            "pixel_m_at_center": [float(dx[grid.height // 2, 0]), dy],
             "reference_bands": LAYERS,
             "nodata": "NaN in reference.tif, check validity.png for textures",
             "resampling": [r.name for r in RESAMPLING],
             "sources": sources,
             "textures": encodings,
         }
+        if population_support is not None:
+            metadata["population_support"] = POPULATION_SUPPORT
+            metadata["resampling"][2] = "conservative_source_area"
         write_json(folder / "metadata.json", metadata)
-        check_textures(folder, layers, encodings)
+        check_textures(folder, layers, encodings, grid)
 
         write_viewer(folder, metadata, quality)
         write_json(

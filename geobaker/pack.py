@@ -374,23 +374,23 @@ class MapReader:
         w, s, e, n = self.grid.bounds
         if not w <= lon <= e or not s <= lat <= n:
             raise ValueError("Point outside map")
-        if isinstance(self.grid, MetricGrid):
-            w, s, e, n = self.grid.extent
+        metric = isinstance(self.grid, MetricGrid)
+        if metric:
             xs, ys = transform("EPSG:4326", self.grid.crs, [lon], [lat])
             lon, lat = xs[0], ys[0]
-            # Snap sub-micrometre projection roundoff at exact pixel boundaries.
-            u, v = (lon - w) / self.grid.pixel, (n - lat) / self.grid.pixel
-            if abs(u - round(u)) < 1e-8:
-                u = round(u)
-            if abs(v - round(v)) < 1e-8:
-                v = round(v)
-        else:
-            if lon == e or lat == s:
-                raise ValueError("Point outside map (west and north edges included)")
-            u, v = (
-                min(self.grid.width - 1, int((lon - w) * self.grid.width / (e - w))),
-                min(self.grid.height - 1, int((n - lat) * self.grid.height / (n - s))),
-            )
+        elif lon == e or lat == s:
+            raise ValueError("Point outside map (west and north edges included)")
+        t = self.grid.transform
+        u, v = (lon - t.c) / t.a, (lat - t.f) / t.e
+        # Both projections and geographic grid arithmetic can move a boundary
+        # a few bits into the preceding pixel (as in profile._query_pixels).
+        if abs(u - round(u)) < 1e-8:
+            u = round(u)
+        if abs(v - round(v)) < 1e-8:
+            v = round(v)
+        if not metric:
+            # The geographic bounds check already excluded the east/south edges.
+            u, v = min(u, self.grid.width - 1), min(v, self.grid.height - 1)
         if not (0 <= u < self.grid.width and 0 <= v < self.grid.height):
             raise ValueError("Point outside map (west and north edges included)")
         x, y = int(u), int(v)

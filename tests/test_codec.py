@@ -79,6 +79,27 @@ class CodecTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader.sample(7, 46.1, ["fake_layer"])
 
+    def test_sample_at_crossing_of_four_blocks(self):
+        self.grid, self.layers, self.sources = demo(192)
+        # A one-pixel river down the first column of the eastern blocks.
+        self.layers[1, :, 127:130] = [30, 80, 30]
+        self.layers[0, 127:130, :] = [[12], [22], [32]]
+        self.encode(strategy="joint")
+        with MapReader(self.path, cache_blocks=1) as reader:
+            np.testing.assert_equal(
+                reader.window(127, 127, 3, 3), self.layers[:, 127:130, 127:130]
+            )
+            for x, y, height, cover in (
+                (128, 128, 22, 80),
+                (127.99, 128, 22, 30),
+                (128, 127.99, 12, 80),
+                (128.01, 128.01, 22, 80),
+            ):
+                lon, lat = self.grid.transform * (x, y)
+                sample = reader.sample(lon, lat)
+                self.assertEqual(sample["elevation_m"], height)
+                self.assertEqual(sample["worldcover"], cover)
+
     def test_height_budget_and_precision(self):
         high = self.encode(max_error=1, strategy="joint")
         self.path = self.root / "exact.gbk"
